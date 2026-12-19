@@ -8,15 +8,21 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
+using static CommunityToolkit.Maui.SourceGenerators.Helpers.BindablePropertyRules;
 
 namespace CommunityToolkit.Maui.SourceGenerators;
 
 [Generator]
 public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 {
-	static readonly BindablePropertySemanticValues emptyBindablePropertySemanticValues = new(default, []);
+	static readonly BindablePropertySemanticValues emptyBindablePropertySemanticValues = new(default, ImmutableArray<BindablePropertyModel>.Empty);
 
+	const string typeOutputsTrackingName = "BindablePropertyTypes";
+	const string modelsTrackingName = "BindablePropertyModels";
+	const string globalAliasPrefix = "global::";
 	const string bindablePropertyFullName = "global::Microsoft.Maui.Controls.BindableProperty";
+
+	static readonly SymbolDisplayFormat returnTypeFormat = SymbolDisplayFormat.CSharpErrorMessageFormat.RemoveMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.UseAsterisksInMultiDimensionalArrays).WithGlobalNamespaceStyle(SymbolDisplayGlobalNamespaceStyle.Included);
 
 	public void Initialize(IncrementalGeneratorInitializationContext context)
 	{
@@ -30,24 +36,26 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 		}
 #endif
 
-		var provider = context.SyntaxProvider.ForAttributeWithMetadataName("CommunityToolkit.Maui.BindablePropertyAttribute",
+		var provider = context.SyntaxProvider.ForAttributeWithMetadataName(SymbolMatching.BindablePropertyAttributeMetadataName,
 				IsNonEmptyPropertyDeclarationSyntax, SemanticTransform)
 			.Where(static x => x.ClassInformation != default || !x.BindableProperties.IsEmpty)
-			.Collect();
+			.WithTrackingName(modelsTrackingName)
+			.Collect()
+			.SelectMany(static (semanticValues, _) => GroupByDeclaringType(semanticValues))
+			.WithTrackingName(typeOutputsTrackingName);
 
-
-		context.RegisterSourceOutput(provider, ExecuteAllValues);
+		context.RegisterSourceOutput(provider, ExecuteTypeOutput);
 	}
 
-	static void ExecuteAllValues(SourceProductionContext context, ImmutableArray<BindablePropertySemanticValues> semanticValues)
+	static ImmutableArray<BindablePropertyTypeOutput> GroupByDeclaringType(ImmutableArray<BindablePropertySemanticValues> semanticValues)
 	{
 		// Pre-allocate dictionary with expected capacity
-		var groupedValues = new Dictionary<(string, string, string, string), List<BindablePropertySemanticValues>>(semanticValues.Length);
+		var groupedValues = new Dictionary<(string, string, string, string, string), List<BindablePropertySemanticValues>>(semanticValues.Length);
 
 		// Single-pass grouping without LINQ
 		foreach (var sv in semanticValues)
 		{
-			var key = (sv.ClassInformation.ClassName, sv.ClassInformation.ContainingNamespace, sv.ClassInformation.ContainingTypes, sv.ClassInformation.GenericTypeParameters);
+			var key = (sv.ClassInformation.ClassName, sv.ClassInformation.ContainingNamespace, sv.ClassInformation.ContainingTypes, sv.ClassInformation.GenericTypeParameters, sv.ClassInformation.TypeIdentity);
 
 			if (!groupedValues.TryGetValue(key, out var list))
 			{
@@ -57,57 +65,45 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 			list.Add(sv);
 		}
 
-		// Use ArrayPool for temporary storage
-		var bindablePropertiesBuffer = System.Buffers.ArrayPool<BindablePropertyModel>.Shared.Rent(32);
+		var hintNames = GeneratedTypeNames.GetUniqueHintNames(groupedValues.Keys.Select(static key => key.Item5));
+		var typeOutputs = ImmutableArray.CreateBuilder<BindablePropertyTypeOutput>(groupedValues.Count);
 
-		try
+		foreach (var keyValuePair in groupedValues)
 		{
-			foreach (var keyValuePair in groupedValues)
+			var (className, containingNamespace, containingTypes, genericTypeParameters, typeIdentity) = keyValuePair.Key;
+			var values = keyValuePair.Value;
+
+			if (values.Count is 0 || string.IsNullOrEmpty(className) || string.IsNullOrEmpty(containingNamespace))
 			{
-				var (className, containingNamespace, containingTypes, genericTypeParameters) = keyValuePair.Key;
-				var values = keyValuePair.Value;
-
-				if (values.Count is 0 || string.IsNullOrEmpty(className) || string.IsNullOrEmpty(containingNamespace))
-				{
-					continue;
-				}
-
-				// Flatten bindable properties without SelectMany allocation
-				var bindablePropertiesCount = 0;
-				foreach (var value in values)
-				{
-					foreach (var bp in value.BindableProperties)
-					{
-						if (bindablePropertiesCount >= bindablePropertiesBuffer.Length)
-						{
-							var newBuffer = System.Buffers.ArrayPool<BindablePropertyModel>.Shared.Rent(bindablePropertiesBuffer.Length * 2);
-							Array.Copy(bindablePropertiesBuffer, newBuffer, bindablePropertiesBuffer.Length);
-							System.Buffers.ArrayPool<BindablePropertyModel>.Shared.Return(bindablePropertiesBuffer);
-							bindablePropertiesBuffer = newBuffer;
-						}
-						bindablePropertiesBuffer[bindablePropertiesCount++] = bp;
-					}
-				}
-
-				var bindableProperties = ImmutableArray.Create(bindablePropertiesBuffer, 0, bindablePropertiesCount);
-
-				var classAccessibility = values[0].ClassInformation.DeclaredAccessibility;
-
-				var combinedClassInfo = new ClassInformation(className, classAccessibility, containingNamespace, containingTypes, genericTypeParameters);
-				var combinedValues = new BindablePropertySemanticValues(combinedClassInfo, bindableProperties);
-
-				var fileNameSuffix = string.IsNullOrEmpty(containingTypes) ? className : string.Concat(containingTypes, ".", className);
-				var source = GenerateSource(combinedValues);
-				SourceStringService.FormatText(ref source);
-				context.AddSource($"{fileNameSuffix}.g.cs", SourceText.From(source, Encoding.UTF8));
+				continue;
 			}
+
+			var bindableProperties = ImmutableArray.CreateBuilder<BindablePropertyModel>();
+			var skippedPropertyStubs = ImmutableArray.CreateBuilder<SkippedPropertyStub>();
+			foreach (var value in values)
+			{
+				bindableProperties.AddRange(value.BindableProperties.AsImmutableArray());
+				skippedPropertyStubs.AddRange(value.SkippedPropertyStubs.AsImmutableArray());
+			}
+
+			var combinedClassInfo = new ClassInformation(className, values[0].ClassInformation.DeclaredAccessibility, containingNamespace, containingTypes, genericTypeParameters, values[0].ClassInformation.ContainingTypeKeywords, values[0].ClassInformation.TypeIdentity, values[0].ClassInformation.HostKeyword);
+			typeOutputs.Add(new BindablePropertyTypeOutput(hintNames[typeIdentity], new BindablePropertySemanticValues(combinedClassInfo, bindableProperties.ToImmutable(), skippedPropertyStubs.ToImmutable())));
 		}
-		finally
-		{
-			System.Buffers.ArrayPool<BindablePropertyModel>.Shared.Return(bindablePropertiesBuffer);
-		}
+
+		return typeOutputs.ToImmutable();
 	}
 
+	static void ExecuteTypeOutput(SourceProductionContext context, BindablePropertyTypeOutput typeOutput)
+	{
+		if (typeOutput.SemanticValues.BindableProperties.AsSpan().IsEmpty && typeOutput.SemanticValues.SkippedPropertyStubs.AsSpan().IsEmpty)
+		{
+			return;
+		}
+
+		var source = GenerateSource(typeOutput.SemanticValues);
+		SourceStringService.FormatText(ref source);
+		context.AddSource($"{typeOutput.HintName}.g.cs", SourceText.From(source, Encoding.UTF8));
+	}
 
 	static string GenerateSource(BindablePropertySemanticValues value)
 	{
@@ -116,7 +112,7 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 		var sb = new StringBuilder(estimatedCapacity);
 
 		// Use string concatenation for simple cases
-		sb.Append("// <auto-generated>\n// See: CommunityToolkit.Maui.SourceGenerators.BindablePropertyAttributeSourceGenerator\n\n#pragma warning disable\n#nullable enable\n\n");
+		sb.Append("// <auto-generated>\n// See: CommunityToolkit.Maui.SourceGenerators.BindablePropertyAttributeSourceGenerator\n\n").Append(GeneratedCodePragmas.Header).Append("\n\n");
 
 		if (!IsGlobalNamespace(value.ClassInformation))
 		{
@@ -127,35 +123,36 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 		if (!string.IsNullOrEmpty(value.ClassInformation.ContainingTypes))
 		{
 			var containingTypeNames = value.ClassInformation.ContainingTypes.Split('.');
-			foreach (var typeName in containingTypeNames)
+			var containingTypeKeywords = value.ClassInformation.GetContainingTypeKeywords(containingTypeNames.Length).ToArray();
+			for (var i = 0; i < containingTypeNames.Length; i++)
 			{
-				sb.Append(value.ClassInformation.DeclaredAccessibility).Append(" partial class ").Append(typeName).Append("\n{\n\n");
+				// Partial parts may omit the accessibility; stating the inner class's accessibility conflicts with a containing type that is declared differently.
+				sb.Append("partial ").Append(containingTypeKeywords[i]).Append(' ').Append(containingTypeNames[i]).Append("\n{\n\n");
 			}
 		}
 
 		// Get the class name with generic parameters
-		var classNameWithGenerics = value.ClassInformation.ClassName;
+		var classNameWithGenerics = GeneratedTypeNames.EscapeIdentifier(value.ClassInformation.ClassName);
 		if (!string.IsNullOrEmpty(value.ClassInformation.GenericTypeParameters))
 		{
-			classNameWithGenerics = string.Concat(value.ClassInformation.ClassName, "<", value.ClassInformation.GenericTypeParameters, ">");
+			classNameWithGenerics = string.Concat(classNameWithGenerics, "<", value.ClassInformation.GenericTypeParameters, ">");
 		}
 
-		sb.Append(value.ClassInformation.DeclaredAccessibility).Append(" partial class ").Append(classNameWithGenerics).Append("\n{\n\n");
+		var unsafeKeyword = value.SkippedPropertyStubs.Any(static stub => stub.NeedsUnsafeHost) ? "unsafe " : string.Empty;
+		sb.Append(value.ClassInformation.DeclaredAccessibility).Append(' ').Append(unsafeKeyword).Append("partial ").Append(value.ClassInformation.EffectiveHostKeyword).Append(' ').Append(classNameWithGenerics).Append("\n{\n\n");
 
-		// Prepare helper builder for file-static class members (static flags + default creators)
-		var fileStaticClassStringBuilder = new StringBuilder(256);
+		var helperClassMembers = new StringBuilder(256);
 		var helperNames = new HashSet<string>();
-
-		// Build fully-qualified declaring type name for helper method casts (include containing types)
-		var fullDeclaringType = string.IsNullOrEmpty(value.ClassInformation.ContainingTypes)
-			? classNameWithGenerics
-			: string.Concat(value.ClassInformation.ContainingTypes, ".", classNameWithGenerics);
 
 		var bindablePropertyInitHelpersClassName = $"__{value.ClassInformation.ClassName}BindablePropertyInitHelpers";
 
 		foreach (var info in value.BindableProperties)
 		{
-			if (info.IsReadOnlyBindableProperty)
+			if (info.IsBindablePropertyFieldDeclared)
+			{
+				GenerateDeclaredBindableProperty(sb, in info, bindablePropertyInitHelpersClassName);
+			}
+			else if (info.IsReadOnlyBindableProperty)
 			{
 				GenerateReadOnlyBindableProperty(sb, in info, bindablePropertyInitHelpersClassName);
 			}
@@ -166,32 +163,30 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 
 			if (info.ShouldUsePropertyInitializer)
 			{
-				// Generate only references within the class; actual static field and creator method
-				// will be placed inside the file static helper class below.
 				if (helperNames.Add(info.InitializingPropertyName))
 				{
-					AppendHelperInitializingField(fileStaticClassStringBuilder, in info);
+					AppendInitializingField(sb, in info);
 				}
 				if (helperNames.Add(info.EffectiveDefaultValueCreatorMethodName))
 				{
-					AppendHelperDefaultValueMethod(fileStaticClassStringBuilder, in info, fullDeclaringType);
+					AppendHelperDefaultValueMethod(helperClassMembers, in info);
 				}
 			}
 
-			GenerateProperty(sb, in info, bindablePropertyInitHelpersClassName);
+			GenerateProperty(sb, in info);
 		}
 
-		// If we generated any helper members and the declaring class is generic,
-		// emit the helper class nested inside the generated partial class so
-		// generic type parameters are in scope for casts used by the helper.
-		if (fileStaticClassStringBuilder.Length > 0 && !string.IsNullOrEmpty(value.ClassInformation.GenericTypeParameters))
+		foreach (var skippedPropertyStub in value.SkippedPropertyStubs)
 		{
-			sb.Append("[global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]");
-			sb.Append("\n");
-			sb.Append("private static class ").Append(bindablePropertyInitHelpersClassName).Append("\n{");
-			sb.Append("\n");
-			sb.Append(fileStaticClassStringBuilder.ToString());
-			sb.Append("}\n\n");
+			sb.Append(skippedPropertyStub.Declaration).Append("\n\n");
+		}
+
+		AppendStaticConstructor(sb, value, bindablePropertyInitHelpersClassName);
+
+		// Nested in the host so the helper can reach private and protected hosts, private members and the host's type parameters.
+		if (helperClassMembers.Length > 0)
+		{
+			AppendHelperClass(sb, bindablePropertyInitHelpersClassName, helperClassMembers);
 		}
 
 		sb.Append('}');
@@ -206,64 +201,36 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 			}
 		}
 
-		// If we generated any helper members and the declaring class is not generic,
-		// emit a file static class with them. Generic types have their helpers emitted
-		// nested inside the class above to ensure type parameter scope.
-		if (fileStaticClassStringBuilder.Length > 0 && string.IsNullOrEmpty(value.ClassInformation.GenericTypeParameters))
-		{
-			sb.Append("\n\nfile static class ").Append(bindablePropertyInitHelpersClassName).Append("\n{\n");
-			sb.Append(fileStaticClassStringBuilder.ToString());
-			sb.Append("}\n");
-		}
-
 		return sb.ToString();
 	}
 
-	[MethodImpl(MethodImplOptions.AggressiveInlining)]
-	static void GenerateReadOnlyBindableProperty(StringBuilder sb, in BindablePropertyModel info, in string fileStaticClassName)
+	static void AppendKeyDocumentation(StringBuilder sb, in BindablePropertyModel info)
 	{
-		// Sanitize the Return Type because Nullable Reference Types cannot be used in the `typeof()` operator
-		var nonNullableReturnType = ConvertToNonNullableTypeSymbol(info.ReturnType);
-		var sanitizedPropertyName = IsDotnetKeyword(info.PropertyName) ? string.Concat("@", info.PropertyName) : info.PropertyName;
+		sb.Append("/// <summary>\r\n/// Key that sets the read-only <see cref=\"")
+			.Append(GeneratedTypeNames.EscapeIdentifier(info.PropertyName))
+			.Append("\"/> property, for example SetValue(")
+			.Append(info.BindablePropertyKeyName)
+			.Append(", value).\r\n/// </summary>\r\n");
+	}
 
-		// Generate BindablePropertyKey for read-only properties
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	static void GenerateReadOnlyBindableProperty(StringBuilder sb, in BindablePropertyModel info, in string helperClassName)
+	{
+		var sanitizedPropertyName = GeneratedTypeNames.EscapeIdentifier(info.PropertyName);
+
+		AppendKeyDocumentation(sb, in info);
 		sb.Append("static readonly global::Microsoft.Maui.Controls.BindablePropertyKey ")
 			.Append(info.BindablePropertyKeyName)
-			.Append(" = \n")
-			.Append(bindablePropertyFullName)
-			.Append(".CreateReadOnly(\"")
-			.Append(sanitizedPropertyName)
-			.Append("\", typeof(")
-			.Append(GetFormattedReturnType(nonNullableReturnType))
-			.Append("), typeof(")
-			.Append(info.DeclaringType)
-			.Append("), null, ")
-			.Append(info.DefaultBindingMode)
-			.Append(", ")
-			.Append(info.ValidateValueMethodName)
-			.Append(", ")
-			.Append(info.PropertyChangedMethodName)
-			.Append(", ")
-			.Append(info.PropertyChangingMethodName)
-			.Append(", ")
-			.Append(info.CoerceValueMethodName)
-			.Append(", ");
-
-		if (info.ShouldUsePropertyInitializer)
-		{
-			sb.Append(fileStaticClassName)
-				.Append('.');
-		}
-
-		sb.Append(info.EffectiveDefaultValueCreatorMethodName)
-			.Append(");\n");
+			.Append(" = \n");
+		AppendCreateExpression(sb, in info, helperClassName, "CreateReadOnly");
+		sb.Append(";\n");
 
 		sb.Append("/// <summary>\r\n/// BindableProperty for the <see cref=\"")
 			.Append(sanitizedPropertyName)
 			.Append("\"/> property.\r\n/// </summary>\r\n");
 
-		// Generate public BindableProperty from the key
-		sb.Append(info.PropertyAccessibility)
+		sb.Append(info.ForwardedAttributes)
+			.Append(info.PropertyAccessibility)
 			.Append(" ")
 			.Append(info.NewKeywordText)
 			.Append("static readonly ")
@@ -280,31 +247,39 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	static void GenerateBindableProperty(StringBuilder sb, in BindablePropertyModel info, in string helperClassName)
 	{
-		// Sanitize the Return Type because Nullable Reference Types cannot be used in the `typeof()` operator
-		var nonNullableReturnType = ConvertToNonNullableTypeSymbol(info.ReturnType);
-		var sanitizedPropertyName = IsDotnetKeyword(info.PropertyName) ? string.Concat("@", info.PropertyName) : info.PropertyName;
+		var sanitizedPropertyName = GeneratedTypeNames.EscapeIdentifier(info.PropertyName);
 
 		sb.Append("/// <summary>\r\n/// BindableProperty for the <see cref=\"")
 			.Append(sanitizedPropertyName)
 			.Append("\"/> property.\r\n/// </summary>\r\n");
 
-		// Generate regular BindableProperty
-		sb.Append(info.PropertyAccessibility)
+		sb.Append(info.ForwardedAttributes)
+			.Append(info.PropertyAccessibility)
 			.Append(" ")
 			.Append(info.NewKeywordText)
 			.Append("static readonly ")
 			.Append(bindablePropertyFullName)
 			.Append(' ')
 			.Append(info.BindablePropertyName)
-			.Append(" = \n")
-			.Append(bindablePropertyFullName)
-			.Append(".Create(\"")
-			.Append(sanitizedPropertyName)
+			.Append(" = \n");
+		AppendCreateExpression(sb, in info, helperClassName, "Create");
+		sb.Append(";\n\n");
+	}
+
+	static void AppendCreateExpression(StringBuilder sb, in BindablePropertyModel info, in string helperClassName, string factoryMethodName)
+	{
+		sb.Append(bindablePropertyFullName)
+			.Append('.')
+			.Append(factoryMethodName)
+			.Append("(\"")
+			.Append(info.PropertyName)
 			.Append("\", typeof(")
-			.Append(GetFormattedReturnType(nonNullableReturnType))
+			.Append(info.NonNullableReturnTypeName)
 			.Append("), typeof(")
-			.Append(info.DeclaringType)
-			.Append("), null, ")
+			.Append(info.DeclaringTypeName)
+			.Append("), ")
+			.Append(info.ResolvedInitializerExpression ?? "null")
+			.Append(", ")
 			.Append(info.DefaultBindingMode)
 			.Append(", ")
 			.Append(info.ValidateValueMethodName)
@@ -319,35 +294,113 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 		if (info.ShouldUsePropertyInitializer)
 		{
 			sb.Append(helperClassName)
-			.Append('.');
+				.Append('.');
 		}
 
 		sb.Append(info.EffectiveDefaultValueCreatorMethodName)
-			.Append(");\n")
-			.Append('\n');
+			.Append(')');
+	}
+
+	static void GenerateDeclaredBindableProperty(StringBuilder sb, in BindablePropertyModel info, in string helperClassName)
+	{
+		if (info.IsReadOnlyBindableProperty && info.IsDeclaredBindablePropertyFieldInitialized)
+		{
+			// Static field initializers of a partial type run in an undefined order across files, so the key lives in a holder class that initializes on first use.
+			var keyHolderName = $"__{info.PropertyName}PropertyKeyHolder";
+			sb.Append("private static class ").Append(keyHolderName).Append("\n{\n")
+				.Append("public static readonly global::Microsoft.Maui.Controls.BindablePropertyKey Key = \n");
+			AppendCreateExpression(sb, in info, helperClassName, "CreateReadOnly");
+			sb.Append(";\n}\n\n");
+			AppendKeyDocumentation(sb, in info);
+			sb.Append("static global::Microsoft.Maui.Controls.BindablePropertyKey ").Append(info.BindablePropertyKeyName).Append(" => ").Append(keyHolderName).Append(".Key;\n\n");
+			sb.Append("static ").Append(bindablePropertyFullName).Append(" Create").Append(info.BindablePropertyName).Append("() => ").Append(info.BindablePropertyKeyName).Append(".BindableProperty;\n\n");
+		}
+		else if (info.IsReadOnlyBindableProperty)
+		{
+			AppendKeyDocumentation(sb, in info);
+			sb.Append("static readonly global::Microsoft.Maui.Controls.BindablePropertyKey ").Append(info.BindablePropertyKeyName).Append(" = \n");
+			AppendCreateExpression(sb, in info, helperClassName, "CreateReadOnly");
+			sb.Append(";\n\n");
+		}
+		else if (info.IsDeclaredBindablePropertyFieldInitialized)
+		{
+			sb.Append("static ").Append(bindablePropertyFullName).Append(" Create").Append(info.BindablePropertyName).Append("() =>\n");
+			AppendCreateExpression(sb, in info, helperClassName, "Create");
+			sb.Append(";\n\n");
+		}
+	}
+
+	// A readonly field can only be assigned in the static constructor, and a type has only one, so this one also assigns the attached fields that have no initializer.
+	static void AppendStaticConstructor(StringBuilder sb, BindablePropertySemanticValues value, string helperClassName)
+	{
+		var assignedProperties = value.BindableProperties.AsImmutableArray().Where(static info => info.IsAssignedInStaticConstructor).ToArray();
+		if (assignedProperties.Length is 0)
+		{
+			return;
+		}
+
+		// A warning-level [Obsolete] on the constructor exempts its assignments to error-level obsolete fields (CS0619).
+		if (assignedProperties.Any(static info => info.IsDeclaredFieldObsolete || info.IsAnyAttachedFieldAssignedByStaticConstructorObsolete))
+		{
+			sb.Append("[global::System.Obsolete]\n");
+		}
+
+		sb.Append("static ").Append(GeneratedTypeNames.EscapeIdentifier(value.ClassInformation.ClassName)).Append("()\n{\n");
+		foreach (var info in assignedProperties)
+		{
+			sb.Append(info.BindablePropertyName).Append(" = ");
+			if (info.IsReadOnlyBindableProperty)
+			{
+				sb.Append(info.BindablePropertyKeyName).Append(".BindableProperty");
+			}
+			else
+			{
+				AppendCreateExpression(sb, in info, helperClassName, "Create");
+			}
+
+			sb.Append(";\n");
+		}
+
+		foreach (var fieldName in assignedProperties[0].AttachedFieldNamesAssignedByStaticConstructor)
+		{
+			sb.Append(fieldName).Append(" = Create").Append(fieldName).Append("();\n");
+		}
+
+		sb.Append("}\n\n");
 	}
 
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
-	static void GenerateProperty(StringBuilder sb, in BindablePropertyModel info, in string bindablePropertyInitHelpersClassName)
+	static void GenerateProperty(StringBuilder sb, in BindablePropertyModel info)
 	{
-		var sanitizedPropertyName = IsDotnetKeyword(info.PropertyName) ? string.Concat("@", info.PropertyName) : info.PropertyName;
-		var formattedReturnType = GetFormattedReturnType(info.ReturnType);
+		var sanitizedPropertyName = GeneratedTypeNames.EscapeIdentifier(info.PropertyName);
+		var formattedReturnType = info.ReturnTypeName;
+
+		// The accessors read the field through an [Obsolete] helper, so a declared field with an error-level [Obsolete] does not break them (CS0619).
+		var bindablePropertyExpression = info.BindablePropertyName;
+		if (info.IsDeclaredFieldObsolete)
+		{
+			var readerName = $"__Read{info.BindablePropertyName}";
+			sb.Append("[global::System.Obsolete]\nprivate static ").Append(bindablePropertyFullName).Append(' ').Append(readerName).Append("() => ").Append(info.BindablePropertyName).Append(";\n\n");
+			bindablePropertyExpression = readerName + "()";
+		}
 
 		sb.Append(info.PropertyAccessibility)
 			.Append(" ")
 			.Append(info.NewKeywordText)
+			.Append(info.ModifierText)
 			.Append("partial ")
 			.Append(formattedReturnType)
 			.Append(' ')
 			.Append(sanitizedPropertyName)
-			.Append("\n{\nget => ");
+			.Append("\n{\n")
+			.Append(info.GetterAccessibility)
+			.Append("get => ");
 
 		if (info.HasInitializer)
 		{
 			if (info.ShouldUsePropertyInitializer)
 			{
-				// Now reference the static flag on the file static helper class
-				sb.Append(bindablePropertyInitHelpersClassName).Append(".").Append(info.InitializingPropertyName);
+				sb.Append(info.InitializingPropertyName);
 			}
 			else
 			{
@@ -360,15 +413,16 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 		sb.Append("(")
 			.Append(formattedReturnType)
 			.Append(")GetValue(")
-			.Append(info.BindablePropertyName)
+			.Append(bindablePropertyExpression)
 			.Append(");\n");
 
 		if (info.SetterAccessibility is not null)
 		{
+			// A dynamic argument would bind SetValue through the C# runtime binder, which is not trim-safe or NativeAOT-safe.
 			sb.Append(info.SetterAccessibility)
-				.Append("set => SetValue(")
-				.Append(info.IsReadOnlyBindableProperty ? info.BindablePropertyKeyName : info.BindablePropertyName)
-				.Append(", value);\n");
+				.Append(info.IsInitOnly ? "init => SetValue(" : "set => SetValue(")
+				.Append(info.IsReadOnlyBindableProperty ? info.BindablePropertyKeyName : bindablePropertyExpression)
+				.Append(info.IsDynamicReturnType ? ", (object?)value);\n" : ", value);\n");
 		}
 		// else Do not create a Setter because the property is read-only
 
@@ -389,7 +443,7 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 
 		var @namespace = propertySymbol.ContainingNamespace.ToDisplayString();
 		var className = propertySymbol.ContainingType.Name;
-		var classAccessibility = propertySymbol.ContainingSymbol.DeclaredAccessibility.ToString().ToLower();
+		var classAccessibility = SyntaxFacts.GetText(propertySymbol.ContainingSymbol.DeclaredAccessibility);
 		var returnType = propertySymbol.Type;
 
 		// Build containing types hierarchy
@@ -398,21 +452,59 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 		// Extract generic type parameters
 		var genericTypeParameters = GetGenericTypeParameters(propertySymbol.ContainingType);
 
-		var propertyInfo = new ClassInformation(className, classAccessibility, @namespace, containingTypes, genericTypeParameters);
+		var propertyInfo = new ClassInformation(className, classAccessibility, @namespace, containingTypes, genericTypeParameters, GeneratedTypeNames.GetContainingTypeKeywords(propertySymbol.ContainingType), GeneratedTypeNames.GetTypeIdentity(propertySymbol.ContainingType), GeneratedTypeNames.GetKeyword(propertySymbol.ContainingType));
 
-		// Use array instead of List to avoid resizing
-		var bindablePropertyModels = new BindablePropertyModel[context.Attributes.Length];
+		if (BindablePropertyRules.GetBlockingDiagnostic(propertySymbol, propertyDeclarationSyntax, cancellationToken) is not null)
+		{
+			return CreateSkippedValues(propertyInfo, propertySymbol, propertyDeclarationSyntax);
+		}
 
 		var doesContainNewKeyword = HasNewKeyword(propertyDeclarationSyntax);
-		var (isReadOnlyBindableProperty, setterAccessibility) = GetSetterAccessibility(propertySymbol, propertyDeclarationSyntax);
+		var (isReadOnlyBindableProperty, setterAccessibility) = GetSetterAccessibility(propertySymbol);
+		var propertyAccessibility = GetPropertyAccessibility(propertySymbol.DeclaredAccessibility);
 
-		var propertyAccessibility = GetPropertyAccessibility(propertySymbol);
-
+		// A duplicated attribute is already a compiler error (CS0579); the first one is enough to keep generating the rest of the type.
 		var attributeData = context.Attributes[0];
-		bindablePropertyModels[0] = CreateBindablePropertyModel(attributeData, propertySymbol.ContainingType, propertySymbol.Name, returnType, doesContainNewKeyword, isReadOnlyBindableProperty, setterAccessibility, hasInitializer, propertyAccessibility);
 
-		return new(propertyInfo, ImmutableArray.Create(bindablePropertyModels));
+		var callbacks = CallbackMethodResolver.ResolveAll(semanticModel, attributeData, propertySymbol.ContainingType.Name, null, needsExpressions: true, cancellationToken);
+		if (!callbacks.CanBeGenerated)
+		{
+			return CreateSkippedValues(propertyInfo, propertySymbol, propertyDeclarationSyntax);
+		}
+
+		var declaredField = DeclaredBindablePropertyFields.Find(propertySymbol.ContainingType, propertySymbol.Name);
+		var declaredFieldInitializedByFactory = declaredField is null ? null : DeclaredBindablePropertyFields.GetInitializedDeclarator(declaredField, cancellationToken);
+
+		// Resolve initializer expression to a fully qualified string for use as defaultValue
+		string? resolvedInitializer = null;
+		if (hasInitializer && propertyDeclarationSyntax.Initializer is not null)
+		{
+			InitializerExpressionResolver.TryResolve(propertyDeclarationSyntax.Initializer.Value, semanticModel, out resolvedInitializer, declaredFieldInitializedByFactory);
+		}
+
+		var bindablePropertyModel = CreateBindablePropertyModel(callbacks, attributeData, propertySymbol, propertyDeclarationSyntax, doesContainNewKeyword, isReadOnlyBindableProperty, setterAccessibility, hasInitializer, propertyAccessibility, resolvedInitializer);
+		bindablePropertyModel = bindablePropertyModel with { AttachedFieldNamesAssignedByStaticConstructor = ImmutableArray<string>.Empty };
+		if (declaredField is not null)
+		{
+			var isInitialized = DeclaredBindablePropertyFields.IsInitialized(declaredField, cancellationToken);
+			var attachedFieldsAssignedByStaticConstructor = isInitialized ? [] : DeclaredBindablePropertyFields.FindAttachedFieldsAssignedByStaticConstructor(propertySymbol.ContainingType, semanticModel, cancellationToken);
+			bindablePropertyModel = bindablePropertyModel with
+			{
+				IsBindablePropertyFieldDeclared = true,
+				IsDeclaredBindablePropertyFieldInitialized = isInitialized,
+				IsDeclaredFieldObsolete = DeclaredBindablePropertyFields.IsObsolete(declaredField),
+				IsAnyAttachedFieldAssignedByStaticConstructorObsolete = attachedFieldsAssignedByStaticConstructor.Any(static field => DeclaredBindablePropertyFields.IsObsolete(field)),
+				AttachedFieldNamesAssignedByStaticConstructor = DeclaredBindablePropertyFields.GetSortedNames(attachedFieldsAssignedByStaticConstructor)
+			};
+		}
+
+		return new(propertyInfo, ImmutableArray.Create(bindablePropertyModel));
 	}
+
+	static BindablePropertySemanticValues CreateSkippedValues(in ClassInformation propertyInfo, IPropertySymbol propertySymbol, PropertyDeclarationSyntax propertyDeclarationSyntax) =>
+		SkippedPropertyStubs.TryCreate(propertySymbol, propertyDeclarationSyntax, out var stub)
+			? new(propertyInfo, ImmutableArray<BindablePropertyModel>.Empty, ImmutableArray.Create(stub))
+			: new(propertyInfo, ImmutableArray<BindablePropertyModel>.Empty);
 
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	static bool HasNewKeyword(PropertyDeclarationSyntax syntax)
@@ -427,37 +519,68 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 		return false;
 	}
 
-	[MethodImpl(MethodImplOptions.AggressiveInlining)]
-	static (bool IsReadOnlyBindableProperty, string? SetterAccessibility) GetSetterAccessibility(IPropertySymbol propertySymbol, PropertyDeclarationSyntax syntax)
+	static string GetModifierText(IPropertySymbol propertySymbol, PropertyDeclarationSyntax propertyDeclarationSyntax)
 	{
-		// Check if property is get-only (no setter)
-		if (propertySymbol.SetMethod is null)
+		var modifiers = new StringBuilder();
+		if (propertyDeclarationSyntax.Modifiers.Any(static modifier => modifier.IsKind(SyntaxKind.UnsafeKeyword)))
 		{
-			return (true, null);
+			modifiers.Append("unsafe ");
 		}
 
-		return (propertySymbol.DeclaredAccessibility, propertySymbol.SetMethod.DeclaredAccessibility) switch
+		if (propertySymbol.IsRequired)
 		{
-			(_, Accessibility.NotApplicable) => throw new NotSupportedException($"The setter type for {propertySymbol.Name} is not yet supported"),
-			(_, Accessibility.Private) => (true, "private "),
-			(_, Accessibility.ProtectedAndInternal) => (true, "private protected "),
-			(_, Accessibility.Protected) => (true, "protected "),
-			(Accessibility.Internal, Accessibility.Internal) => (false, " "), // Keep the SetterAccessibility empty because the Property is Internal and the setter will inherit that accessbility modified, e.g. `internal string Test { get; set; }`
-			(_, Accessibility.Internal) => (false, "internal "),
-			(Accessibility.ProtectedOrInternal, Accessibility.ProtectedOrInternal) => (false, " "), // Keep the SetterAccessibility empty because the Property is protected internal and the setter will inherit that accessbility modified, e.g. `protected internal string Test { get; set; }`
-			(_, Accessibility.ProtectedOrInternal) => (false, "protected internal "),
-			(_, Accessibility.Public) => (false, " "), // Keep the SetterAccessibility empty because the Property is public and the setter will inherit that accessbility modified, e.g. `public string Test { get; set; }`
-			_ => throw new NotSupportedException($"The setter type for {propertySymbol.Name} is not yet supported"),
+			modifiers.Append("required ");
+		}
+
+		if (propertySymbol.IsVirtual)
+		{
+			modifiers.Append("virtual ");
+		}
+
+		if (propertySymbol.IsSealed)
+		{
+			modifiers.Append("sealed ");
+		}
+
+		if (propertySymbol.IsOverride)
+		{
+			modifiers.Append("override ");
+		}
+
+		return modifiers.ToString();
+	}
+
+	// A partial implementation must repeat a restricted getter exactly, otherwise the compiler reports CS8799.
+	static string GetGetterAccessibility(IPropertySymbol propertySymbol)
+	{
+		var getterAccessibility = propertySymbol.GetMethod?.DeclaredAccessibility;
+		if (getterAccessibility is null || getterAccessibility == propertySymbol.DeclaredAccessibility)
+		{
+			return string.Empty;
+		}
+
+		return GetRestrictedGetterKeywords(getterAccessibility.Value);
+	}
+
+	internal static string GetRestrictedGetterKeywords(Accessibility getterAccessibility)
+	{
+		return getterAccessibility switch
+		{
+			Accessibility.Private => "private ",
+			Accessibility.ProtectedAndInternal => "private protected ",
+			Accessibility.Protected => "protected ",
+			Accessibility.Internal => "internal ",
+			Accessibility.ProtectedOrInternal => "protected internal ",
+			_ => string.Empty
 		};
 	}
 
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
-	static string GetPropertyAccessibility(IPropertySymbol propertySymbol) => propertySymbol.DeclaredAccessibility switch
+	internal static string GetPropertyAccessibility(Accessibility declaredAccessibility) => declaredAccessibility switch
 	{
 		Accessibility.Internal => "internal",
 		Accessibility.ProtectedOrInternal => "protected internal",
-		Accessibility.Public => "public",
-		_ => throw new NotSupportedException($"The property accessibility, {propertySymbol.DeclaredAccessibility}, for {propertySymbol.Name} is not supported. The supported accessibility kinds are `public`, `internal` and `protected internal`."),
+		_ => "public" // Public, and unreachable for the rest: GetDeclarationDiagnostic rejects every other accessibility before this runs.
 	};
 
 	static string GetContainingTypes(INamedTypeSymbol typeSymbol)
@@ -473,7 +596,7 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 
 		while (current is not null)
 		{
-			stack.Push(current.Name);
+			stack.Push(GeneratedTypeNames.GetEscapedNameWithTypeParameters(current));
 			current = current.ContainingType;
 		}
 
@@ -498,42 +621,33 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 			return string.Empty;
 		}
 
-		var typeParams = typeSymbol.TypeParameters;
-		if (typeParams.Length == 1)
-		{
-			return typeParams[0].Name;
-		}
-
-		var sb = new StringBuilder(typeParams.Length * 10);
-		for (int i = 0; i < typeParams.Length; i++)
-		{
-			if (i > 0)
-			{
-				sb.Append(", ");
-			}
-			sb.Append(typeParams[i].Name);
-		}
-
-		return sb.ToString();
+		return GeneratedTypeNames.GetEscapedTypeParameterNames(typeSymbol);
 	}
 
-	static BindablePropertyModel CreateBindablePropertyModel(in AttributeData attributeData, in INamedTypeSymbol declaringType, in string propertyName, in ITypeSymbol returnType, in bool doesContainNewKeyword, in bool isReadOnly, in string? setterAccessibility, in bool hasInitializer, in string? propertyAccessibility)
+	static BindablePropertyModel CreateBindablePropertyModel(CallbackResolution callbacks, in AttributeData attributeData, IPropertySymbol propertySymbol, PropertyDeclarationSyntax propertyDeclarationSyntax, in bool doesContainNewKeyword, in bool isReadOnly, in string? setterAccessibility, in bool hasInitializer, in string? propertyAccessibility, in string? resolvedInitializerExpression)
 	{
-		if (attributeData.AttributeClass is null)
-		{
-			throw new ArgumentException($"{nameof(attributeData)}.{nameof(attributeData.AttributeClass)} Cannot Be Null", nameof(attributeData));
-		}
+		var declaringType = propertySymbol.ContainingType;
+		var propertyName = propertySymbol.Name;
+		var returnType = propertySymbol.Type;
 
-		var coerceValueMethodName = attributeData.GetNamedMethodGroupArgumentsAttributeValueByNameAsString(nameof(BindablePropertyModel.CoerceValueMethodName));
-		var defaultBindingMode = attributeData.GetNamedTypeArgumentsAttributeValueForDefaultBindingMode(nameof(BindablePropertyModel.DefaultBindingMode), "(Microsoft.Maui.Controls.BindingMode)0");
-		var defaultValueCreatorMethodName = attributeData.GetNamedMethodGroupArgumentsAttributeValueByNameAsString(nameof(BindablePropertyModel.DefaultValueCreatorMethodName));
-		var propertyChangedMethodName = attributeData.GetNamedMethodGroupArgumentsAttributeValueByNameAsString(nameof(BindablePropertyModel.PropertyChangedMethodName));
-		var propertyChangingMethodName = attributeData.GetNamedMethodGroupArgumentsAttributeValueByNameAsString(nameof(BindablePropertyModel.PropertyChangingMethodName));
-		var validateValueMethodName = attributeData.GetNamedMethodGroupArgumentsAttributeValueByNameAsString(nameof(BindablePropertyModel.ValidateValueMethodName));
+		var coerceValueMethodName = callbacks.GetExpression("CoerceValueMethodName");
+		var defaultBindingMode = attributeData.GetNamedTypeArgumentsAttributeValueForDefaultBindingMode(nameof(BindablePropertyModel.DefaultBindingMode), isReadOnly ? AttributeExtensions.ReadOnlyDefaultBindingMode : AttributeExtensions.WritableDefaultBindingMode);
+		var defaultValueCreatorMethodName = callbacks.GetExpression("DefaultValueCreatorMethodName");
+		var propertyChangedMethodName = callbacks.GetExpression("PropertyChangedMethodName");
+		var propertyChangingMethodName = callbacks.GetExpression("PropertyChangingMethodName");
+		var validateValueMethodName = callbacks.GetExpression("ValidateValueMethodName");
 		var newKeywordText = doesContainNewKeyword ? "new " : string.Empty;
 
-		return new BindablePropertyModel(propertyName, returnType, declaringType, defaultBindingMode, validateValueMethodName, propertyChangedMethodName, propertyChangingMethodName, coerceValueMethodName, defaultValueCreatorMethodName, newKeywordText, isReadOnly, setterAccessibility, hasInitializer, propertyAccessibility);
+		// Only use the resolved initializer when there's no explicit DefaultValueCreatorMethodName
+		var effectiveResolvedInitializer = defaultValueCreatorMethodName is "null" ? resolvedInitializerExpression : null;
+
+		// Nullable Reference Types cannot be used in the `typeof()` operator
+		var nonNullableReturnTypeName = GetFormattedTypeOfOperandType(ConvertToNonNullableTypeSymbol(returnType));
+
+		return new BindablePropertyModel(propertyName, GetFormattedReturnType(returnType), nonNullableReturnTypeName, GetFormattedReturnType(declaringType), defaultBindingMode, validateValueMethodName, propertyChangedMethodName, propertyChangingMethodName, coerceValueMethodName, defaultValueCreatorMethodName, newKeywordText, isReadOnly, setterAccessibility, hasInitializer, propertyAccessibility, effectiveResolvedInitializer, IsObsolete(propertySymbol), GetModifierText(propertySymbol, propertyDeclarationSyntax), propertySymbol.SetMethod?.IsInitOnly is true, GetGetterAccessibility(propertySymbol), IsOverridable(propertySymbol), propertySymbol.GetForwardedAttributesText(), returnType.TypeKind is TypeKind.Dynamic);
 	}
+
+	static bool IsOverridable(IPropertySymbol propertySymbol) => propertySymbol.IsVirtual || (propertySymbol.IsOverride && !propertySymbol.IsSealed);
 
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	static ITypeSymbol ConvertToNonNullableTypeSymbol(in ITypeSymbol typeSymbol)
@@ -559,11 +673,8 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 	{
 		cancellationToken.ThrowIfCancellationRequested();
 
-		return node is PropertyDeclarationSyntax { AttributeLists.Count: > 0 };
+		return GeneratorTargetDeclarations.IsAttributedPropertyDeclaration(node);
 	}
-
-	[MethodImpl(MethodImplOptions.AggressiveInlining)]
-	static bool IsDotnetKeyword(in string name) => SyntaxFacts.GetKeywordKind(name) is not SyntaxKind.None;
 
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	static bool IsGlobalNamespace(in ClassInformation classInformation)
@@ -571,64 +682,79 @@ public class BindablePropertyAttributeSourceGenerator : IIncrementalGenerator
 		return classInformation.ContainingNamespace is "<global namespace>";
 	}
 
-	static string GetFormattedReturnType(ITypeSymbol typeSymbol)
+	// Roslyn writes the ranks of nested arrays in the right order (int[][,] is not int[,][]), which concatenating element type and rank gets wrong; the error message format would write multi-dimensional arrays as int[*,*].
+	// Roslyn's display does not escape contextual keywords (file, required, scoped) used as a type parameter name.
+	internal static string GetFormattedReturnType(ITypeSymbol typeSymbol) =>
+		string.Concat(typeSymbol.ToDisplayParts(returnTypeFormat).Select(static part => part.Kind is SymbolDisplayPartKind.TypeParameterName && !part.ToString().StartsWith("@", StringComparison.Ordinal) ? GeneratedTypeNames.EscapeIdentifier(part.ToString()) : part.ToString()));
+
+	// typeof(dynamic) is CS1962: at run time a dynamic property is an object property
+	static string GetFormattedTypeOfOperandType(ITypeSymbol typeSymbol) => typeSymbol.TypeKind is TypeKind.Dynamic ? "object" : GetFormattedReturnType(typeSymbol);
+
+	static bool IsObsolete(IPropertySymbol propertySymbol) => SymbolMatching.HasAttribute(propertySymbol, "System.ObsoleteAttribute");
+
+	static void AppendInitializingField(StringBuilder sb, in BindablePropertyModel info)
 	{
-		if (typeSymbol is IArrayTypeSymbol arrayTypeSymbol)
-		{
-			// Get the element type name (e.g., "int")
-			string elementType = GetFormattedReturnType(arrayTypeSymbol.ElementType);
-
-			// Construct the correct rank syntax with commas (e.g., "[,]")
-			var rank = arrayTypeSymbol.Rank > 1 ? new string(',', arrayTypeSymbol.Rank - 1) : string.Empty;
-
-			return string.Concat(elementType, "[", rank, "]");
-		}
-		else
-		{
-			// Use ToDisplayString with the correct format for the base type (e.g., "int")
-			return typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
-		}
-	}
-
-	/// <summary>
-	/// Appends the initializing flag into the file-static helper class.
-	/// </summary>
-	/// <param name="fileStaticClassStringBuilder">Helper StringBuilder used to collect helper members.</param>
-	/// <param name="info">Property model.</param>
-	static void AppendHelperInitializingField(StringBuilder fileStaticClassStringBuilder, in BindablePropertyModel info)
-	{
-		// Make the flag public static so it can be referenced from the generated partial class in the same file.
-		fileStaticClassStringBuilder.Append("public static volatile bool ")
+		sb.Append("[global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]\nprivate bool ")
 			.Append(info.InitializingPropertyName)
-			.Append(" = false;\n");
+			.Append(";\n\n");
+	}
+
+	static void AppendHelperClass(StringBuilder sb, string helperClassName, StringBuilder helperMembers)
+	{
+		sb.Append("[global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]\n")
+			.Append("private static class ").Append(helperClassName).Append("\n{\n")
+			.Append(helperMembers)
+			.Append("}\n\n");
 	}
 
 	/// <summary>
-	/// Appends a default value creator method into the file-static helper class.
-	/// The method sets the static initializing flag, reads the property's initializer value by casting the bindable
-	/// to the declaring type, then clears the flag and returns the value.
+	/// Appends a default value creator that reads the property's initializer value through the property getter.
+	/// The flag lives on the instance being created, so other instances and threads keep reading their own values, and the finally block clears it even when the getter throws.
 	/// </summary>
-	/// <param name="fileStaticClassStringBuilder">Helper StringBuilder used to collect helper members.</param>
-	/// <param name="info">Property model.</param>
-	/// <param name="fullDeclaringType">Declaring type including containing types and generic parameters.</param>
-	static void AppendHelperDefaultValueMethod(StringBuilder fileStaticClassStringBuilder, in BindablePropertyModel info, string fullDeclaringType)
+	static void AppendHelperDefaultValueMethod(StringBuilder helperMembers, in BindablePropertyModel info)
 	{
-		var sanitizedPropertyName = IsDotnetKeyword(info.PropertyName) ? string.Concat("@", info.PropertyName) : info.PropertyName;
+		var sanitizedPropertyName = GeneratedTypeNames.EscapeIdentifier(info.PropertyName);
 
-		fileStaticClassStringBuilder.Append("public static object ")
+		// A warning-level [Obsolete] on the creator exempts its use of an error-level obsolete property (CS0619). An obsolete host or outer type already exempts the nested helper.
+		if (info.IsObsolete)
+		{
+			helperMembers.Append("[global::System.Obsolete]\n");
+		}
+
+		helperMembers.Append("public static object? ")
 			.Append(info.EffectiveDefaultValueCreatorMethodName)
 			.Append("(global::Microsoft.Maui.Controls.BindableObject bindable)\n")
 			.Append("{\n")
+			.Append("var host = (")
+			.Append(info.DeclaringTypeName)
+			.Append(")bindable;\n")
+			.Append(GetReentrancyGuard(info))
+			.Append("host.")
 			.Append(info.InitializingPropertyName)
 			.Append(" = true;\n")
-			.Append("var defaultValue = ((")
-			.Append(fullDeclaringType)
-			.Append(")bindable).")
+			.Append("try\n{\n")
+			.Append("return host.")
 			.Append(sanitizedPropertyName)
-			.Append(";\n")
+			.Append(";\n}\n")
+			.Append("finally\n{\n")
+			.Append("host.")
 			.Append(info.InitializingPropertyName)
-			.Append(" = false;\n")
-			.Append("return defaultValue;\n")
+			.Append(" = false;\n}\n")
 			.Append("}\n\n");
+	}
+
+	// The alias is for code; the message names the type the way the user wrote it.
+	static string GetDeclaringTypeNameWithoutGlobalAlias(in BindablePropertyModel info) =>
+		info.DeclaringTypeName.StartsWith(globalAliasPrefix, StringComparison.Ordinal) ? info.DeclaringTypeName[globalAliasPrefix.Length..] : info.DeclaringTypeName;
+
+	// An override that reads GetValue instead of calling base re-enters this creator before MAUI stores the context, which would overflow the stack and kill the process.
+	static string GetReentrancyGuard(in BindablePropertyModel info)
+	{
+		if (!info.IsOverridable)
+		{
+			return string.Empty;
+		}
+
+		return $"if (host.{info.InitializingPropertyName})\n{{\nthrow new global::System.InvalidOperationException(\"{GetDeclaringTypeNameWithoutGlobalAlias(info)}.{info.PropertyName} must return its default value from base.{info.PropertyName} or a field, not from GetValue({info.BindablePropertyName}), because the default value is still being created.\");\n}}\n";
 	}
 }

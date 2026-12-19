@@ -13,7 +13,6 @@ on:
             - '*'
 
 env:
-    LATEST_NET_VERSION: '10.0.x'
     PathToCommunityToolkitAnalyzersBenchmarksCsproj: 'src/CommunityToolkit.Maui.Analyzers.Benchmarks/CommunityToolkit.Maui.Analyzers.Benchmarks.csproj'
     PathToCommunityToolkitSourceGeneratorsBenchmarksCsproj: 'src/CommunityToolkit.Maui.SourceGenerators.Benchmarks/CommunityToolkit.Maui.SourceGenerators.Benchmarks.csproj'
 
@@ -27,24 +26,25 @@ jobs:
         runs-on: windows-latest            
         steps:
             -   name: Checkout code
-                uses: actions/checkout@main
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-            -   name: Install Latest Version of .NET, v${{ env.LATEST_NET_VERSION }}
-                uses: actions/setup-dotnet@v5
+            -   name: Load shared environment variables
+                uses: ./.github/actions/load-shared-env
+
+            -   name: Pin the .NET SDK to the feature band of workload set v${{ env.CommunityToolkitSample_WorkloadSet_Version }}
+                id: sdk-band
+                uses: ./.github/actions/pin-dotnet-sdk-band
                 with:
-                    dotnet-version: ${{ env.LATEST_NET_VERSION }}
-                    dotnet-quality: 'ga'
+                    workload-set: ${{ env.CommunityToolkitSample_WorkloadSet_Version }}
+
+            -   name: Install the .NET SDK, v${{ steps.sdk-band.outputs.sdk-band }}
+                uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+                with:
+                    dotnet-version: ${{ steps.sdk-band.outputs.sdk-band }}
+                    dotnet-quality: ${{ steps.sdk-band.outputs.dotnet-quality }}
 
             -   name: Install .NET MAUI Workload
-                run: |
-                    dotnet workload install maui
-                    dotnet workload update
-
-            -   name: Install Tizen Workload
-                run: |
-                    Invoke-WebRequest 'https://raw.githubusercontent.com/Samsung/Tizen.NET/main/workload/scripts/workload-install.ps1' -OutFile 'workload-install.ps1'
-                    .\workload-install.ps1
-                shell: pwsh
+                run: dotnet workload install maui --version ${{ env.CommunityToolkitSample_WorkloadSet_Version }}
 
             -   name: Display dotnet info
                 run: dotnet --info
@@ -53,10 +53,13 @@ jobs:
                 run: dotnet run --project ${{ env.PathToCommunityToolkitAnalyzersBenchmarksCsproj }} -c Release -- -a "${{ runner.temp }}"
 
             -   name: Run Source Generator Benchmarks
-                run: dotnet run --project ${{ env.PathToCommunityToolkitSourceGeneratorsBenchmarksCsproj }} -c Release -- -a "${{ runner.temp }}"
+                run: |
+                    dotnet build-server shutdown
+                    dotnet build ${{ env.PathToCommunityToolkitSourceGeneratorsBenchmarksCsproj }} -c Release -m:1 --disable-build-servers
+                    dotnet run --no-build --project ${{ env.PathToCommunityToolkitSourceGeneratorsBenchmarksCsproj }} -c Release -- -a "${{ runner.temp }}"
 
             -   name: Publish Benchmarks
-                uses: actions/upload-artifact@v6
+                uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
                 with:
                     name: Benchmarks
                     path: |

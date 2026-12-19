@@ -62,7 +62,7 @@ public class MediaElementOptionsTests : BaseViewTest
 		// change defaults then create a new MediaElement and verify it picked them up
 		options.SetDefaultAndroidViewType(AndroidViewType.TextureView);
 		options.SetIsAndroidForegroundServiceEnabled(false);
-		options.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(true);
+		MediaElementOptions.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(true);
 
 		var mediaElement = new MediaElement();
 
@@ -78,7 +78,7 @@ public class MediaElementOptionsTests : BaseViewTest
 		// change defaults then create a new MediaElement and verify it picked them up
 		options.SetDefaultAndroidViewType(AndroidViewType.TextureView);
 		options.SetIsAndroidForegroundServiceEnabled(true);
-		options.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(false);
+		MediaElementOptions.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(false);
 
 		var mediaElement = new MediaElement();
 
@@ -94,13 +94,25 @@ public class MediaElementOptionsTests : BaseViewTest
 		// change defaults then create a new MediaElement and verify it picked them up
 		options.SetDefaultAndroidViewType(AndroidViewType.TextureView);
 		options.SetIsAndroidForegroundServiceEnabled(false);
-		options.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(false);
+		MediaElementOptions.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(false);
 
 		var mediaElement = new MediaElement();
 
 		mediaElement.AndroidViewType.Should().Be(AndroidViewType.TextureView);
 		mediaElement.IsAndroidForegroundServiceEnabled.Should().BeFalse();
 	}
+
+#pragma warning disable CS8600, CS8604, CS8625 // The tests pass null to parameters that are not nullable on purpose
+	[Fact]
+	public void UseMauiCommunityToolkitMediaElement_NullBuilder_ThrowsArgumentNullException()
+	{
+		MauiAppBuilder? builder = null;
+
+		var exception = Assert.Throws<ArgumentNullException>(() => builder.UseMauiCommunityToolkitMediaElement(false));
+
+		exception.ParamName.Should().Be("builder");
+	}
+#pragma warning restore CS8600, CS8604, CS8625
 
 	protected override void Dispose(bool isDisposing)
 	{

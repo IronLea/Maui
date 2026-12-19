@@ -1,6 +1,9 @@
 ﻿using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using CommunityToolkit.Maui.Converters;
 using CommunityToolkit.Maui.Core;
+using CommunityToolkit.Maui.Core.Extensions;
+using Microsoft.Extensions.Logging;
 
 namespace CommunityToolkit.Maui.Views;
 
@@ -31,6 +34,15 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 	/// Bindable property for the <see cref="Duration"/> property.
 	/// </summary>
 	public static readonly BindableProperty DurationProperty = durationPropertyKey.BindableProperty;
+
+	static readonly BindablePropertyKey fullScreenStatePropertyKey =
+		BindableProperty.CreateReadOnly(nameof(FullScreenState), typeof(MediaElementScreenState), typeof(MediaElement),
+			MediaElementScreenState.Default, propertyChanged: OnFullScreenStatePropertyChanged);
+
+	/// <summary>
+	/// Bindable property for the <see cref="FullScreenState"/> property.
+	/// </summary>
+	public static readonly BindableProperty FullScreenStateProperty = fullScreenStatePropertyKey.BindableProperty;
 
 	/// <summary>
 	/// Bindable property for the <see cref="ShouldAutoPlay"/> property.
@@ -121,6 +133,10 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 	/// </summary>
 	public static readonly BindableProperty MetadataArtworkUrlProperty = BindableProperty.Create(nameof(MetadataArtworkUrl), typeof(string), typeof(MediaElement), MediaElementDefaults.MetadataArtworkUrl);
 
+	// An AsyncLocal follows the source update through its awaits (Android and Windows), and does not reach what runs outside of it: the events that
+	// the player raises on its own and those of the app's own calls.
+	static readonly AsyncLocal<SourceUpdate?> currentSourceUpdate = new();
+
 	readonly WeakEventManager eventManager = new();
 	readonly SemaphoreSlim seekToSemaphoreSlim = new(1, 1);
 
@@ -156,6 +172,13 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 
 	/// <inheritdoc cref="IMediaElement.SeekCompleted"/>
 	public event EventHandler SeekCompleted
+	{
+		add => eventManager.AddEventHandler(value);
+		remove => eventManager.RemoveEventHandler(value);
+	}
+
+	/// <inheritdoc cref="IMediaElement.FullScreenStateChanged"/>
+	public event EventHandler<FullScreenStateChangedEventArgs> FullScreenStateChanged
 	{
 		add => eventManager.AddEventHandler(value);
 		remove => eventManager.RemoveEventHandler(value);
@@ -224,6 +247,7 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 	/// <summary>
 	/// Gets the current <see cref="Position"/> of the media playback.
 	/// </summary>
+	/// <remarks>To change the position, call <see cref="SeekTo(TimeSpan, CancellationToken)"/>.</remarks>
 	public TimeSpan Position => (TimeSpan)GetValue(PositionProperty);
 
 	/// <summary>
@@ -289,6 +313,8 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 	/// <summary>
 	/// Gets or sets the <see cref="ShouldShowPlaybackControls"/> indicating whether playback controls should be shown.
 	/// </summary>
+	/// <remarks>The default is <see langword="false"/>: the platform's playback controls, including their full-screen button (see
+	/// <see cref="FullScreenState"/>), are hidden until this is set to <see langword="true"/>.</remarks>
 	public bool ShouldShowPlaybackControls
 	{
 		get => (bool)GetValue(ShouldShowPlaybackControlsProperty);
@@ -298,6 +324,28 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 	/// <summary>
 	/// Gets or sets the <see cref="Source"/> of the media.
 	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// A source without data (a <see cref="UriMediaSource"/> without <see cref="UriMediaSource.Uri"/>, a <see cref="FileMediaSource"/> or
+	/// <see cref="ResourceMediaSource"/> without a path, a <see cref="StreamMediaSource"/> without a stream) empties the player and reports
+	/// <see cref="MediaElementState.None"/>, like a <see langword="null"/> source. On iOS and Mac Catalyst, a <see cref="ResourceMediaSource"/> whose
+	/// file is not in the app bundle, or whose path has no extension, is handled the same way, and a warning is logged. A kind of
+	/// <see cref="MediaSource"/> that the platform does not support is reported through <see cref="MediaFailed"/>.
+	/// </para>
+	/// <para>
+	/// A source that cannot be applied or played is reported through <see cref="MediaFailed"/>. The change of the source raises events while it
+	/// applies the source: <see cref="StateChanged"/> (for example for <see cref="MediaElementState.Opening"/>), PropertyChanging and
+	/// PropertyChanged (for example of <see cref="Position"/> or <see cref="Duration"/>) and <see cref="MediaFailed"/> for a source that cannot be
+	/// applied. An exception thrown by one of their handlers is not a failure of the source, and does not reach the code that set the source, which
+	/// is often MAUI's (XAML, a binding): it is caught and logged, the change goes on and applies the source, and once the change has ended the
+	/// first of these exceptions is reported through <see cref="MediaFailed"/>, without setting <see cref="CurrentState"/> to
+	/// <see cref="MediaElementState.Failed"/>. The events that the player raises afterwards, for example <see cref="MediaOpened"/> once the media
+	/// is ready to play, are not part of the change. On Android, when the system refuses to start the
+	/// foreground service of the media notification (see <see cref="IsAndroidForegroundServiceEnabled"/>) while a source is applied, for example
+	/// on Android 12 and later while the app is in the background, the change reports it like an exception of an event handler, through
+	/// <see cref="MediaFailed"/>: the media plays without the notification, and the next change of the source tries to start the service again.
+	/// </para>
+	/// </remarks>
 	[TypeConverter(typeof(MediaSourceConverter))]
 	public MediaSource? Source
 	{
@@ -342,8 +390,10 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 	}
 
 	/// <summary>
-	/// Gets or sets the <see cref="Volume"/> of the media.
+	/// Gets or sets the volume of the audio, from 0 (silence) to 1 (full volume).
 	/// </summary>
+	/// <remarks>The default is 1. Bindings to this property are two-way by default.</remarks>
+	/// <exception cref="ArgumentOutOfRangeException">The value is less than 0 or greater than 1.</exception>
 	public double Volume
 	{
 		get => (double)GetValue(VolumeProperty);
@@ -369,6 +419,13 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 	{
 		get => (MediaElementState)GetValue(CurrentStateProperty);
 		private set => SetValue(currentStatePropertyKey, value);
+	}
+
+	/// <inheritdoc cref="IMediaElement.FullScreenState"/>
+	public MediaElementScreenState FullScreenState
+	{
+		get => (MediaElementScreenState)GetValue(FullScreenStateProperty);
+		private set => SetValue(fullScreenStatePropertyKey, value);
 	}
 
 	/// <inheritdoc/>
@@ -407,6 +464,8 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 		set => SetValue(mediaHeightPropertyKey, value);
 	}
 
+	SourceUpdate? RunningSourceUpdate => currentSourceUpdate.Value is SourceUpdate sourceUpdate && sourceUpdate.IsRunningFor(this) ? sourceUpdate : null;
+
 	/// <inheritdoc/>
 	public void Dispose()
 	{
@@ -442,6 +501,13 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 		}
 		finally
 		{
+			// When the token ended the wait, the seek can still end or fail later, and nothing awaits its task any more: the task is cancelled, so that a
+			// later failure cannot fault it (an unobserved exception, TaskScheduler.UnobservedTaskException). A failure that came first is observed here.
+			if (!seekCompletedTaskCompletionSource.TrySetCanceled(token))
+			{
+				_ = seekCompletedTaskCompletionSource.Task.Exception;
+			}
+
 			seekCompletedTaskCompletionSource = new();
 			seekToSemaphoreSlim.Release();
 		}
@@ -454,10 +520,55 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 		Handler?.Invoke(nameof(StopRequested));
 	}
 
+	void IMediaElement.MediaEnded() => OnMediaEnded();
+
+	void IMediaElement.MediaFailed(MediaFailedEventArgs args) => OnMediaFailed(args);
+
+	void IMediaElement.MediaOpened() => OnMediaOpened();
+
+	void IMediaElement.SeekCompleted() => OnSeekCompleted();
+
+	void IMediaElement.CurrentStateChanged(MediaElementState newState) => CurrentState = newState;
+
+	void IMediaElement.ReportFullScreenState(MediaElementScreenState newState) => FullScreenState = newState;
+
+	// The code that sets the Source is often MAUI's (XAML, a binding), so the app cannot catch what its event handlers throw during the update. The
+	// exception is caught where the event is raised (RaiseEvent, OnPropertyChanging, OnPropertyChanged), before it can end the update or leave a
+	// property that MAUI was setting unable to change again.
+	async ValueTask IMediaElement.RunSourceUpdate(Func<ValueTask> updateSource, ILogger logger)
+	{
+		var sourceUpdate = new SourceUpdate(this, logger);
+
+		// An async method gives its caller back the caller's AsyncLocal values, so only the update and its continuations see this one.
+		currentSourceUpdate.Value = sourceUpdate;
+		try
+		{
+			await updateSource();
+		}
+		finally
+		{
+			sourceUpdate.End();
+		}
+	}
+
+	void IMediaElement.ReportSourceUpdateException(Exception exception, string failure, ILogger logger)
+	{
+		if (RunningSourceUpdate is SourceUpdate sourceUpdate)
+		{
+			sourceUpdate.Report(exception, failure);
+			return;
+		}
+
+		// A subclass can run PlatformUpdateSource outside UpdateSource: with no update to end, the report is raised at once
+		var update = new SourceUpdate(this, logger);
+		update.Report(exception, failure);
+		update.End();
+	}
+
 	internal void OnMediaEnded()
 	{
 		CurrentState = MediaElementState.Stopped;
-		eventManager.HandleEvent(this, EventArgs.Empty, nameof(MediaEnded));
+		RaiseEvent(EventArgs.Empty, nameof(MediaEnded));
 	}
 
 	internal void OnMediaFailed(MediaFailedEventArgs args)
@@ -465,13 +576,58 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 		((IMediaElement)this).Duration = ((IMediaElement)this).Position = TimeSpan.Zero;
 
 		CurrentState = MediaElementState.Failed;
-		eventManager.HandleEvent(this, args, nameof(MediaFailed));
+		RaiseEvent(args, nameof(MediaFailed));
 	}
+
+	internal void StopPositionTimer() => ClearTimer();
 
 	internal void OnMediaOpened()
 	{
-		InitializeTimer();
-		eventManager.HandleEvent(this, EventArgs.Empty, nameof(MediaOpened));
+		// Windows raises MediaOpened on the player's worker thread, so an open that was already running when the handler disconnected arrives after
+		// StopPositionTimer. Starting the timer there would leave a root for the MediaElement that nothing stops again. Handler is checked on the
+		// UI thread, where DisconnectHandler clears it, so a disconnect cannot run between the check and the start.
+		if (Dispatcher.IsDispatchRequired)
+		{
+			Dispatcher.Dispatch(InitializeTimerWhileConnected);
+		}
+		else
+		{
+			InitializeTimerWhileConnected();
+		}
+
+		RaiseEvent(EventArgs.Empty, nameof(MediaOpened));
+	}
+
+	/// <inheritdoc/>
+	/// <remarks>
+	/// While the change of <see cref="Source"/> applies the source, an exception thrown by a PropertyChanged handler is caught (see <see cref="Source"/>).
+	/// </remarks>
+	protected override void OnPropertyChanged([CallerMemberName] string? propertyName = null)
+	{
+		try
+		{
+			base.OnPropertyChanged(propertyName);
+		}
+		catch (Exception exception) when (RunningSourceUpdate is SourceUpdate sourceUpdate)
+		{
+			sourceUpdate.Catch(exception);
+		}
+	}
+
+	/// <inheritdoc/>
+	/// <remarks>
+	/// While the change of <see cref="Source"/> applies the source, an exception thrown by a PropertyChanging handler is caught (see <see cref="Source"/>).
+	/// </remarks>
+	protected override void OnPropertyChanging([CallerMemberName] string? propertyName = null)
+	{
+		try
+		{
+			base.OnPropertyChanging(propertyName);
+		}
+		catch (Exception exception) when (RunningSourceUpdate is SourceUpdate sourceUpdate)
+		{
+			sourceUpdate.Catch(exception);
+		}
 	}
 
 	/// <inheritdoc/>
@@ -527,6 +683,15 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 		oldMediaSource?.SourceChanged -= mediaElement.OnSourceChanged;
 	}
 
+	static void OnFullScreenStatePropertyChanged(BindableObject bindable, object oldValue, object newValue)
+	{
+		var mediaElement = (MediaElement)bindable;
+		var previousState = (MediaElementScreenState)oldValue;
+		var newState = (MediaElementScreenState)newValue;
+
+		mediaElement.OnFullScreenStateChanged(new FullScreenStateChangedEventArgs(previousState, newState));
+	}
+
 	static void OnCurrentStatePropertyChanged(BindableObject bindable, object oldValue, object newValue)
 	{
 		var mediaElement = (MediaElement)bindable;
@@ -536,21 +701,21 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 		mediaElement.OnStateChanged(new MediaStateChangedEventArgs(previousState, newState));
 	}
 
-	void IMediaElement.MediaEnded() => OnMediaEnded();
-
-	void IMediaElement.MediaFailed(MediaFailedEventArgs args) => OnMediaFailed(args);
-
-	void IMediaElement.MediaOpened() => OnMediaOpened();
-
-	void IMediaElement.SeekCompleted() => OnSeekCompleted();
-
-	void IMediaElement.CurrentStateChanged(MediaElementState newState) => CurrentState = newState;
-
 	void OnTimerTick(object? sender, EventArgs e)
 	{
 		OnPositionRequested();
 		OnUpdateStatus();
 		Handler?.Invoke(nameof(StatusUpdated));
+	}
+
+	void InitializeTimerWhileConnected()
+	{
+		if (Handler is null)
+		{
+			return;
+		}
+
+		InitializeTimer();
 	}
 
 	void InitializeTimer()
@@ -584,21 +749,87 @@ public partial class MediaElement : View, IMediaElement, IDisposable
 		InvalidateMeasure();
 	}
 
-	void OnPositionChanged(MediaPositionChangedEventArgs mediaPositionChangedEventArgs) =>
-		eventManager.HandleEvent(this, mediaPositionChangedEventArgs, nameof(PositionChanged));
+	void OnPositionChanged(MediaPositionChangedEventArgs mediaPositionChangedEventArgs) => RaiseEvent(mediaPositionChangedEventArgs, nameof(PositionChanged));
 
-	void OnStateChanged(MediaStateChangedEventArgs mediaStateChangedEventArgs) =>
-		eventManager.HandleEvent(this, mediaStateChangedEventArgs, nameof(StateChanged));
+	void OnStateChanged(MediaStateChangedEventArgs mediaStateChangedEventArgs) => RaiseEvent(mediaStateChangedEventArgs, nameof(StateChanged));
 
-	void OnPauseRequested() => eventManager.HandleEvent(this, EventArgs.Empty, nameof(PauseRequested));
+	void OnFullScreenStateChanged(FullScreenStateChangedEventArgs fullScreenStateChangedEventArgs) => RaiseEvent(fullScreenStateChangedEventArgs, nameof(FullScreenStateChanged));
 
-	void OnPlayRequested() => eventManager.HandleEvent(this, EventArgs.Empty, nameof(PlayRequested));
+	void OnPauseRequested() => RaiseEvent(EventArgs.Empty, nameof(PauseRequested));
 
-	void OnStopRequested() => eventManager.HandleEvent(this, EventArgs.Empty, nameof(StopRequested));
+	void OnPlayRequested() => RaiseEvent(EventArgs.Empty, nameof(PlayRequested));
 
-	void OnSeekCompleted() => eventManager.HandleEvent(this, EventArgs.Empty, nameof(SeekCompleted));
+	void OnStopRequested() => RaiseEvent(EventArgs.Empty, nameof(StopRequested));
 
-	void OnPositionRequested() => eventManager.HandleEvent(this, EventArgs.Empty, nameof(PositionRequested));
+	void OnSeekCompleted() => RaiseEvent(EventArgs.Empty, nameof(SeekCompleted));
 
-	void OnUpdateStatus() => eventManager.HandleEvent(this, EventArgs.Empty, nameof(StatusUpdated));
+	void OnPositionRequested() => RaiseEvent(EventArgs.Empty, nameof(PositionRequested));
+
+	void OnUpdateStatus() => RaiseEvent(EventArgs.Empty, nameof(StatusUpdated));
+
+	void RaiseEvent(object eventArgs, string eventName)
+	{
+		try
+		{
+			eventManager.HandleEvent(this, eventArgs, eventName);
+		}
+		catch (Exception exception) when (RunningSourceUpdate is SourceUpdate sourceUpdate)
+		{
+			sourceUpdate.Catch(exception);
+		}
+	}
+
+	sealed class SourceUpdate(MediaElement mediaElement, ILogger logger)
+	{
+		const string handlerExceptionMessage = "An event handler threw an exception while the source of the MediaElement was updated";
+
+		// Code that captured the flow of the update, such as the continuation of an async event handler, can run after the update has ended: the
+		// update then catches nothing more, and lets go of the MediaElement, which that code must not keep alive.
+		MediaElement? runningFor = mediaElement;
+		string? firstFailure;
+
+		public bool IsRunningFor(MediaElement element) => ReferenceEquals(Volatile.Read(ref runningFor), element);
+
+		public void Catch(Exception exception) => Report(exception.UnwrapHandlerException(), handlerExceptionMessage);
+
+		public void Report(Exception exception, string failure)
+		{
+			var description = Describe(failure, exception);
+			logger.LogError(exception, "{LogMessage}", description);
+			Interlocked.CompareExchange(ref firstFailure, description, null);
+		}
+
+		public void End()
+		{
+			var element = Interlocked.Exchange(ref runningFor, null);
+			var failure = Interlocked.Exchange(ref firstFailure, null);
+			if (element is null || failure is null)
+			{
+				return;
+			}
+
+			// Not through OnMediaFailed: the source has not failed, so CurrentState, Duration and Position stay as the update set them.
+			try
+			{
+				element.eventManager.HandleEvent(element, new MediaFailedEventArgs(failure), nameof(MediaFailed));
+			}
+			catch (Exception mediaFailedException)
+			{
+				// Reported like the exceptions of the update, it would be reported again, and again.
+				logger.LogError(mediaFailedException.UnwrapHandlerException(), "{LogMessage}", $"A {nameof(MediaFailed)} handler threw an exception while this was reported: {failure}");
+			}
+		}
+
+		static string Describe(string failure, Exception exception) => $"{failure}: {exception.GetType().FullName}: {GetMessage(exception)}";
+
+		static string GetMessage(Exception exception)
+		{
+#if ANDROID
+			// Java.Lang.Throwable hides Exception.Message, which only holds a generic "was thrown" text.
+			return (exception as Java.Lang.Throwable)?.Message ?? exception.Message;
+#else
+			return exception.Message;
+#endif
+		}
+	}
 }

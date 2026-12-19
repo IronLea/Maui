@@ -1,7 +1,6 @@
+using System.Globalization;
 using CommunityToolkit.Maui.SourceGenerators.Models;
 using CommunityToolkit.Maui.SourceGenerators.UnitTests;
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Xunit;
 
 namespace CommunityToolkit.Maui.SourceGenerators.UnitTests;
@@ -12,14 +11,11 @@ public class BindablePropertyModelTests : BaseTest
 	public void BindablePropertyName_ReturnsCorrectPropertyName()
 	{
 		// Arrange
-		var compilation = CreateCompilation("public class TestClass { public string TestProperty { get; set; } }");
-		var typeSymbol = compilation.GetTypeByMetadataName("TestClass")!;
-		var propertySymbol = typeSymbol.GetMembers("TestProperty").OfType<IPropertySymbol>().First();
-
 		var model = new BindablePropertyModel(
 			"TestProperty",
-			propertySymbol.Type,
-			typeSymbol,
+			"string",
+			"string",
+			"TestClass",
 			"Microsoft.Maui.Controls.BindingMode.OneWay",
 			"null",
 			"null",
@@ -30,7 +26,8 @@ public class BindablePropertyModelTests : BaseTest
 			true, // IsReadOnlyBindableProperty
 			string.Empty, // SetterAccessibility
 			false,
-			"null"
+			"null",
+			null
 		);
 
 		// Act
@@ -44,10 +41,6 @@ public class BindablePropertyModelTests : BaseTest
 	public void BindablePropertyModel_WithAllParameters_StoresCorrectValues()
 	{
 		// Arrange
-		var compilation = CreateCompilation("public class TestClass { public string TestProperty { get; set; } }");
-		var typeSymbol = compilation.GetTypeByMetadataName("TestClass")!;
-		var propertySymbol = typeSymbol.GetMembers("TestProperty").OfType<IPropertySymbol>().First();
-
 		const string propertyName = "TestProperty";
 		const string defaultBindingMode = "Microsoft.Maui.Controls.BindingMode.TwoWay";
 		const string validateValueMethodName = "ValidateValue";
@@ -62,8 +55,9 @@ public class BindablePropertyModelTests : BaseTest
 		// Act
 		var model = new BindablePropertyModel(
 			propertyName,
-			propertySymbol.Type,
-			typeSymbol,
+			"string",
+			"string",
+			"TestClass",
 			defaultBindingMode,
 			validateValueMethodName,
 			propertyChangedMethodName,
@@ -74,13 +68,15 @@ public class BindablePropertyModelTests : BaseTest
 			true, // IsReadOnlyBindableProperty
 			string.Empty, // SetterAccessibility
 			hasInitializer,
-			propertyAccessibility
+			propertyAccessibility,
+			null
 		);
 
 		// Assert
 		Assert.Equal(propertyName, model.PropertyName);
-		Assert.Equal(propertySymbol.Type, model.ReturnType);
-		Assert.Equal(typeSymbol, model.DeclaringType);
+		Assert.Equal("string", model.ReturnTypeName);
+		Assert.Equal("string", model.NonNullableReturnTypeName);
+		Assert.Equal("TestClass", model.DeclaringTypeName);
 		Assert.Equal(defaultBindingMode, model.DefaultBindingMode);
 		Assert.Equal(validateValueMethodName, model.ValidateValueMethodName);
 		Assert.Equal(propertyChangedMethodName, model.PropertyChangedMethodName);
@@ -91,7 +87,7 @@ public class BindablePropertyModelTests : BaseTest
 		Assert.Equal(hasInitializer, model.HasInitializer);
 		Assert.Equal("TestPropertyProperty", model.BindablePropertyName);
 		Assert.Equal(defaultValueCreatorMethodName, model.EffectiveDefaultValueCreatorMethodName);
-		Assert.Equal("IsInitializingTestProperty", model.InitializingPropertyName);
+		Assert.Equal("__isInitializingTestProperty", model.InitializingPropertyName);
 		Assert.Equal(propertyAccessibility, model.PropertyAccessibility);
 	}
 
@@ -116,15 +112,12 @@ public class BindablePropertyModelTests : BaseTest
 	public void SemanticValues_WithClassInfoAndProperties_StoresCorrectValues()
 	{
 		// Arrange
-		var compilation = CreateCompilation("public class TestClass { public string TestProperty { get; set; } }");
-		var typeSymbol = compilation.GetTypeByMetadataName("TestClass")!;
-		var propertySymbol = typeSymbol.GetMembers("TestProperty").OfType<IPropertySymbol>().First();
-
 		var classInfo = new ClassInformation("TestClass", "public", "TestNamespace");
 		var bindableProperty = new BindablePropertyModel(
 			"TestProperty",
-			propertySymbol.Type,
-			typeSymbol,
+			"string",
+			"string",
+			"TestClass",
 			"Microsoft.Maui.Controls.BindingMode.OneWay",
 			"null",
 			"null",
@@ -135,7 +128,8 @@ public class BindablePropertyModelTests : BaseTest
 			true, // IsReadOnlyBindableProperty
 			string.Empty, // SetterAccessibilityText
 			false,
-			"public"
+			"public",
+			null
 		);
 
 		var bindableProperties = new[] { bindableProperty }.ToImmutableArray();
@@ -149,41 +143,18 @@ public class BindablePropertyModelTests : BaseTest
 		Assert.Single(semanticValues.BindableProperties);
 	}
 
-	static Compilation CreateCompilation(string source)
-	{
-		var syntaxTree = CSharpSyntaxTree.ParseText(source);
-		var references = new[]
-		{
-			MetadataReference.CreateFromFile(typeof(object).Assembly.Location)
-		};
-
-		return CSharpCompilation.Create(
-			"TestAssembly",
-			[syntaxTree],
-			references,
-			new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-	}
-
 	[Fact]
 	public void BindablePropertyName_WithInitializer_ReturnsCorrectEffectiveDefaultValueCreatorMethodName()
 	{
 		// Arrange
-		var compilation = CreateCompilation(
-			/* language=C#-test */
-			//lang=csharp
-			"""
-			public class TestClass { public string TestProperty { get; set; } = "Initial Value"; }");
-			""");
-		var typeSymbol = compilation.GetTypeByMetadataName("TestClass")!;
-		var propertySymbol = typeSymbol.GetMembers("TestProperty").OfType<IPropertySymbol>().First();
-
 		const string propertyName = "TestProperty";
 		const bool hasInitializer = true;
 
 		var model = new BindablePropertyModel(
 			propertyName,
-			propertySymbol.Type,
-			typeSymbol,
+			"string",
+			"string",
+			"TestClass",
 			"Microsoft.Maui.Controls.BindingMode.OneWay",
 			"null",
 			"null",
@@ -194,7 +165,8 @@ public class BindablePropertyModelTests : BaseTest
 			true,
 			string.Empty,
 			hasInitializer,
-			"public"
+			"public",
+			null
 		);
 
 		// Act
@@ -208,22 +180,14 @@ public class BindablePropertyModelTests : BaseTest
 	public void BindablePropertyName_WithInitializerAndDefaulValueCreator_ReturnsCorrectEffectiveDefaultValueCreatorMethodName()
 	{
 		// Arrange
-		var compilation = CreateCompilation(
-			/* language=C#-test */
-			//lang=csharp
-			"""
-			public class TestClass { public string TestProperty { get; set; } = "Initial Value"; }
-			""");
-		var typeSymbol = compilation.GetTypeByMetadataName("TestClass")!;
-		var propertySymbol = typeSymbol.GetMembers("TestProperty").OfType<IPropertySymbol>().First();
-
 		const string propertyName = "TestProperty";
 		const bool hasInitializer = true;
 
 		var model = new BindablePropertyModel(
 			propertyName,
-			propertySymbol.Type,
-			typeSymbol,
+			"string",
+			"string",
+			"TestClass",
 			"Microsoft.Maui.Controls.BindingMode.OneWay",
 			"null",
 			"null",
@@ -234,7 +198,8 @@ public class BindablePropertyModelTests : BaseTest
 			true,
 			string.Empty,
 			hasInitializer,
-			"public"
+			"public",
+			null
 		);
 
 		// Act
@@ -242,5 +207,28 @@ public class BindablePropertyModelTests : BaseTest
 
 		// Assert
 		Assert.Equal("CreateTextDefaultValue", effectiveDefaultValueCreatorMethodName);
+	}
+
+	[Theory]
+	[InlineData("tr-TR")]
+	[InlineData("az-Latn-AZ")]
+	public void BindablePropertyKeyName_IsCultureInvariant(string cultureName)
+	{
+		var originalCulture = CultureInfo.CurrentCulture;
+		try
+		{
+			// The generators run inside the app developer's compiler, so a Turkish machine must not turn "IsBusy" into "ısBusyPropertyKey".
+			CultureInfo.CurrentCulture = new CultureInfo(cultureName);
+
+			var model = new BindablePropertyModel("IsBusy", "bool", "bool", "TestClass", "Microsoft.Maui.Controls.BindingMode.OneWay", "null", "null", "null", "null", "null", string.Empty, true, string.Empty, false, "public", null);
+			var attachedModel = new AttachedBindablePropertyModel("IsBusy", "bool", "global::System.Boolean", "null", "Microsoft.Maui.Controls.BindingMode.OneWay", "null", "null", "null", "null", "null", null, null, "public", null, null, null, true);
+
+			Assert.Equal("isBusyPropertyKey", model.BindablePropertyKeyName);
+			Assert.Equal("isBusyPropertyKey", attachedModel.BindablePropertyKeyName);
+		}
+		finally
+		{
+			CultureInfo.CurrentCulture = originalCulture;
+		}
 	}
 }

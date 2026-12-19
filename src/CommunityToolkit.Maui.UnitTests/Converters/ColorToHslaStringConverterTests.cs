@@ -146,18 +146,45 @@ public class ColorToHslaStringConverterTests : BaseOneWayConverterTest<ColorToHs
 		Assert.Equal(expectedResult, resultConvertFrom);
 	}
 
-	[Fact]
-	public void ColorToRgbStringConverterCultureTest()
+	[Theory]
+	[InlineData("uk-UA", "HSLA(0,0%,0%,0,5)")]
+	[InlineData("tr-TR", "HSLA(0,%0,%0,0,5)")]
+	public void ColorToRgbStringConverterCultureTest(string cultureName, string expectedResult)
 	{
-		var expectedResult = "HSLA(0,0%,0%,0,5)";
+		var culture = new System.Globalization.CultureInfo(cultureName);
 		var converter = new ColorToHslaStringConverter();
 		var color = new Color(0, 0, 0, 0.5f);
 
-		var resultConvert = ((ICommunityToolkitValueConverter)converter).Convert(color, typeof(string), null, new System.Globalization.CultureInfo("uk-UA"));
-		var resultConvertFrom = converter.ConvertFrom(color, new System.Globalization.CultureInfo("uk-UA"));
+		var resultConvert = ((ICommunityToolkitValueConverter)converter).Convert(color, typeof(string), null, culture);
+		var resultConvertFrom = converter.ConvertFrom(color, culture);
 
 		Assert.Equal(expectedResult, resultConvert);
 		Assert.Equal(expectedResult, resultConvertFrom);
+	}
+
+	[Theory]
+	[InlineData("de-DE", "HSLA(360,100 %,50 %,0,5)")]
+	[InlineData("tr-TR", "HSLA(360,%100,%50,0,5)")]
+	public void ColorToHslaStringConverter_UsesPassedCultureForAllComponents(string cultureName, string expectedResult)
+	{
+		var originalCulture = System.Globalization.CultureInfo.CurrentCulture;
+		try
+		{
+			System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("en-US");
+			var converter = new ColorToHslaStringConverter();
+			var color = Colors.Red.WithAlpha(0.5f);
+			var culture = new System.Globalization.CultureInfo(cultureName);
+
+			var resultConvert = ((ICommunityToolkitValueConverter)converter).Convert(color, typeof(string), null, culture);
+			var resultConvertFrom = converter.ConvertFrom(color, culture);
+
+			Assert.Equal(expectedResult, resultConvert);
+			Assert.Equal(expectedResult, resultConvertFrom);
+		}
+		finally
+		{
+			System.Globalization.CultureInfo.CurrentCulture = originalCulture;
+		}
 	}
 
 	[Fact]
@@ -168,5 +195,37 @@ public class ColorToHslaStringConverterTests : BaseOneWayConverterTest<ColorToHs
 		Assert.Throws<ArgumentNullException>(() => ((ICommunityToolkitValueConverter)new ColorToHslaStringConverter()).Convert(null, typeof(string), null, null));
 		Assert.Throws<ArgumentNullException>(() => ((ICommunityToolkitValueConverter)new ColorToHslaStringConverter()).Convert(new Color(), null, null, null));
 #pragma warning restore CS8625 // Cannot convert null literal to non-nullable reference type.
+	}
+
+	[CulturedTheory(cultures: ["en-US", "de-DE", "tr-TR", "ar-SA"])]
+	[MemberData(nameof(ValidInputData))]
+	public void ColorToHslaStringConverter_ValidInput_NullCulture_IgnoresCurrentCulture(float red, float green, float blue, float alpha, string expectedResult)
+	{
+		var converter = new ColorToHslaStringConverter();
+		var color = new Color(red, green, blue, alpha);
+
+		var resultConvert = ((ICommunityToolkitValueConverter)converter).Convert(color, typeof(string), null, null);
+
+		Assert.Equal(expectedResult, resultConvert);
+		Assert.Equal(expectedResult, converter.ConvertFrom(color));
+		Assert.Equal(expectedResult, converter.ConvertFrom(color, null));
+	}
+
+	[Theory]
+	[InlineData("en-US")]
+	[InlineData("tr-TR")]
+	[InlineData("de-DE")]
+	public void ColorToHslaStringConverter_InvariantCulture_UsesDocumentedFormat(string currentCultureName)
+	{
+		var currentCulture = System.Globalization.CultureInfo.GetCultureInfo(currentCultureName);
+		System.Globalization.CultureInfo.CurrentCulture = currentCulture;
+		System.Globalization.CultureInfo.CurrentUICulture = currentCulture;
+		var converter = new ColorToHslaStringConverter();
+		var color = Colors.Red.WithAlpha(0.5f);
+
+		var resultConvert = ((ICommunityToolkitValueConverter)converter).Convert(color, typeof(string), null, System.Globalization.CultureInfo.InvariantCulture);
+
+		Assert.Equal("HSLA(360,100%,50%,0.5)", resultConvert);
+		Assert.Equal("HSLA(360,100%,50%,0.5)", converter.ConvertFrom(color, System.Globalization.CultureInfo.InvariantCulture));
 	}
 }

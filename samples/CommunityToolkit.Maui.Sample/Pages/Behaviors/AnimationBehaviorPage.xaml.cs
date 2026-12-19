@@ -9,14 +9,23 @@ public partial class AnimationBehaviorPage : BasePage<AnimationBehaviorViewModel
 	{
 		InitializeComponent();
 	}
+
+	protected override void OnDisappearing()
+	{
+		base.OnDisappearing();
+
+		BindingContext.StopSpin();
+	}
+
+	void OnStopSpinClicked(object? sender, EventArgs e) => SpinningBorder.CancelAnimations();
 }
 
 partial class SampleScaleAnimation : BaseAnimation
 {
-	public override async Task Animate(VisualElement view, CancellationToken token)
+	public override async Task Animate(VisualElement view, CancellationToken token = default)
 	{
-		await view.ScaleToAsync(1.2, Length, Easing).WaitAsync(token);
-		await view.ScaleToAsync(1, Length, Easing).WaitAsync(token);
+		await view.ScaleToAsync(1.2, Length, Easing, token);
+		await view.ScaleToAsync(1, Length, Easing, token);
 	}
 }
 
@@ -24,6 +33,6 @@ partial class SampleScaleToAnimation : BaseAnimation
 {
 	public double Scale { get; set; }
 
-	public override Task Animate(VisualElement view, CancellationToken token)
-		=> view.ScaleToAsync(Scale, Length, Easing).WaitAsync(token);
+	public override Task Animate(VisualElement view, CancellationToken token = default)
+		=> view.ScaleToAsync(Scale, Length, Easing, token);
 }

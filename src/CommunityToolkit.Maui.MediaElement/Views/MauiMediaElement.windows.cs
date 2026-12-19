@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Runtime.InteropServices;
 using CommunityToolkit.Maui.Extensions;
 using CommunityToolkit.Maui.Primitives;
 using CommunityToolkit.Maui.Views;
@@ -22,35 +21,129 @@ namespace CommunityToolkit.Maui.Core.Views;
 /// </summary>
 public partial class MauiMediaElement : Grid, IDisposable
 {
-	[LibraryImport("user32.dll")]
-	internal static partial IntPtr GetForegroundWindow();
-
-	/// <summary>
-	/// Safely gets the foreground window handle, returning null if no foreground window exists.
-	/// </summary>
-	internal static IntPtr? TryGetForegroundWindow()
-	{
-		var hwnd = GetForegroundWindow();
-		return hwnd == IntPtr.Zero ? null : hwnd;
-	}
+	readonly WeakEventManager fullScreenEventManager = new();
 	readonly Popup popup = new();
 	readonly Grid fullScreenGrid = new();
 	readonly MediaPlayerElement mediaPlayerElement;
 	readonly CustomTransportControls? customTransportControls;
 	bool doesNavigationBarExistBeforeFullScreen;
+	bool didPageSetNavigationBarVisibility;
+	Page? pageWithHiddenNavigationBar;
 	bool isDisposed;
+
+	// Null unless the button itself made the window full screen: a window that the app made full screen (a kiosk app, its own full-screen key)
+	// stays full screen when the element leaves it. The presenter itself is kept, not its kind: SetPresenter(kind) applies the window's default
+	// presenter or a new one, which would drop the settings of a presenter the app applied (no resizing, a minimum size, a compact overlay size).
+	AppWindowPresenter? windowPresenterBeforeFullScreen;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="MauiMediaElement"/> class.
 	/// </summary>
 	/// <param name="mediaPlayerElement"></param>
+	/// <exception cref="ArgumentNullException">Thrown when <paramref name="mediaPlayerElement"/> is <see langword="null"/>.</exception>
 	public MauiMediaElement(MediaPlayerElement mediaPlayerElement)
 	{
+		ArgumentNullException.ThrowIfNull(mediaPlayerElement);
+
 		LoadResourceDictionary();
 		this.mediaPlayerElement = mediaPlayerElement;
 		customTransportControls = SetTransportControls();
 		Children.Add(this.mediaPlayerElement);
 	}
+
+	/// <summary>
+	/// Finalizer
+	/// </summary>
+	~MauiMediaElement() => Dispose(false);
+
+	/// <summary>
+	/// Occurs when the element moved into its full-screen popup, or back out of it.
+	/// </summary>
+	internal event EventHandler<FullScreenStateChangedEventArgs> FullScreenStateChanged
+	{
+		add => fullScreenEventManager.AddEventHandler(value);
+		remove => fullScreenEventManager.RemoveEventHandler(value);
+	}
+
+	/// <summary>
+	/// Gets the presented page.
+	/// </summary>
+	protected static Page CurrentPage =>
+		PageExtensions.GetCurrentPage(Application.Current?.Windows.FirstOrDefault()?.Page ?? throw new InvalidOperationException($"{nameof(Page)} cannot be null."));
+
+	/// <summary>
+	/// Releases the managed and unmanaged resources used by the <see cref="MauiMediaElement"/>.
+	/// </summary>
+	public void Dispose()
+	{
+		Dispose(true);
+		GC.SuppressFinalize(this);
+	}
+
+	/// <summary>
+	/// Releases the managed and unmanaged resources used by the <see cref="MauiMediaElement"/>.
+	/// </summary>
+	protected virtual void Dispose(bool disposing)
+	{
+		if (isDisposed)
+		{
+			return;
+		}
+
+		if (disposing)
+		{
+			// The button is a XAML object: only Dispose(true) may touch it, Dispose(false) runs on the finalizer thread
+			if (customTransportControls?.FullScreenButton is not null)
+			{
+				customTransportControls.FullScreenButton.Click -= OnFullScreenButtonClick;
+			}
+
+			// Disposed while the element is shown full screen (the page was popped and the handler disconnected): its button stops working, so
+			// nothing else would take the window out of full screen, close the popup over the disposed player or bring the navigation bar back.
+			// The element's XamlRoot stays set after it left the tree, so its window is still known here.
+			if (fullScreenGrid.Children.Contains(mediaPlayerElement))
+			{
+				if (GetAppWindowOfThisElement() is AppWindow appWindow)
+				{
+					LeaveFullScreen(appWindow);
+				}
+				else
+				{
+					MoveElementOutOfFullScreen();
+				}
+			}
+
+			var mediaPlayer = mediaPlayerElement.MediaPlayer;
+			mediaPlayer.Pause();
+
+			// Assigning Source starts an engine load whose async error work item races MediaPlayer.Dispose, an access violation in MFMediaEngine
+			var attachedSource = mediaPlayer.Source;
+			if (attachedSource is not null)
+			{
+				mediaPlayer.Source = null;
+			}
+
+			mediaPlayerElement.SetMediaPlayer(null);
+
+			// https://learn.microsoft.com/en-us/windows/uwp/audio-video-camera/play-audio-and-video-with-mediaplayer Shows how to dispose the MediaSource
+			(attachedSource as Windows.Media.Core.MediaSource)?.Dispose();
+			mediaPlayer.Dispose();
+		}
+
+		isDisposed = true;
+	}
+
+	// The window that hosts the element, not the foreground one: another window of the app (or of another app) is in front when the button is
+	// pressed from the keyboard or by assistive technology. The XamlRoot stays set once the element has been in a window, also after it left it.
+	AppWindow? GetAppWindowOfThisElement() =>
+		XamlRoot?.ContentIslandEnvironment is Microsoft.UI.Content.ContentIslandEnvironment environment && environment.AppWindowId.Value is not 0
+			? AppWindow.GetFromWindowId(environment.AppWindowId)
+			: null;
+
+	static Page GetCurrentPageOfWindow(AppWindow appWindow) =>
+		Application.Current?.Windows.FirstOrDefault(window => window.Handler?.PlatformView is Microsoft.UI.Xaml.Window platformWindow && platformWindow.AppWindow.Id == appWindow.Id)?.Page is Page page
+			? PageExtensions.GetCurrentPage(page)
+			: CurrentPage;
 
 	void LoadResourceDictionary()
 	{
@@ -115,112 +208,113 @@ public partial class MauiMediaElement : Grid, IDisposable
 		return temp;
 	}
 
-	/// <summary>
-	/// Finalizer
-	/// </summary>
-	~MauiMediaElement() => Dispose(false);
-
-	/// <summary>
-	/// Releases the managed and unmanaged resources used by the <see cref="MauiMediaElement"/>.
-	/// </summary>
-	public void Dispose()
+	void OnFullScreenButtonClick(object sender, RoutedEventArgs e)
 	{
-		Dispose(true);
-		GC.SuppressFinalize(this);
-	}
-
-	/// <summary>
-	/// Gets the presented page.
-	/// </summary>
-	protected static Page CurrentPage =>
-		PageExtensions.GetCurrentPage(Application.Current?.Windows[0].Page ?? throw new InvalidOperationException($"{nameof(Page)} cannot be null."));
-
-	/// <summary>
-	/// Releases the managed and unmanaged resources used by the <see cref="MauiMediaElement"/>.
-	/// </summary>
-	protected virtual void Dispose(bool disposing)
-	{
-		if (isDisposed)
+		// A button that can be pressed is in a window, so its element has one: without a window there is nothing to put in full screen
+		if (GetAppWindowOfThisElement() is not AppWindow appWindow)
 		{
 			return;
 		}
-		if (customTransportControls?.FullScreenButton is not null)
+
+		// The app can also put its window in or out of full screen (a kiosk app, its own full-screen key), so the presenter of the window does not
+		// tell where the element is: the click does what the icon offers for the element.
+		if (fullScreenGrid.Children.Contains(mediaPlayerElement))
 		{
-			customTransportControls.FullScreenButton.Click -= OnFullScreenButtonClick;
-		}
-
-		if (disposing)
-		{
-			mediaPlayerElement.MediaPlayer.Pause();
-
-			if (mediaPlayerElement.MediaPlayer.Source is Windows.Media.Core.MediaSource mediaSource)
-			{
-				// Dispose the MediaSource to release the resources
-				// https://learn.microsoft.com/en-us/windows/uwp/audio-video-camera/play-audio-and-video-with-mediaplayer Shows how to dispose the MediaSource
-				mediaSource.Dispose();
-			}
-			mediaPlayerElement.MediaPlayer.Source = null;
-			mediaPlayerElement.MediaPlayer.Dispose();
-			mediaPlayerElement.SetMediaPlayer(null);
-		}
-
-		isDisposed = true;
-	}
-
-	static AppWindow GetAppWindowForCurrentWindow()
-	{
-		var windowHandle = TryGetForegroundWindow() ?? throw new InvalidOperationException("No foreground window found.");
-		var id = Win32Interop.GetWindowIdFromWindow(windowHandle);
-		return AppWindow.GetFromWindowId(id);
-	}
-
-	void OnFullScreenButtonClick(object sender, RoutedEventArgs e)
-	{
-		var currentPage = CurrentPage;
-		var appWindow = GetAppWindowForCurrentWindow();
-
-		if (appWindow.Presenter.Kind is AppWindowPresenterKind.FullScreen)
-		{
-			appWindow.SetPresenter(AppWindowPresenterKind.Default);
-			Shell.SetNavBarIsVisible(CurrentPage, doesNavigationBarExistBeforeFullScreen);
-
-			if (popup.IsOpen)
-			{
-				popup.IsOpen = false;
-				popup.Child = null;
-				fullScreenGrid.Children.Clear();
-			}
-			Children.Add(mediaPlayerElement);
-
-			var parent = mediaPlayerElement.Parent as FrameworkElement;
-			mediaPlayerElement.Width = parent?.Width ?? mediaPlayerElement.Width;
-			mediaPlayerElement.Height = parent?.Height ?? mediaPlayerElement.Height;
+			LeaveFullScreen(appWindow);
 		}
 		else
 		{
-			appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
-			doesNavigationBarExistBeforeFullScreen = Shell.GetNavBarIsVisible(currentPage);
-			Shell.SetNavBarIsVisible(CurrentPage, false);
-
-			var displayInfo = DeviceDisplay.Current.MainDisplayInfo;
-			mediaPlayerElement.Width = displayInfo.Width / displayInfo.Density;
-			mediaPlayerElement.Height = displayInfo.Height / displayInfo.Density;
-
-			Children.Clear();
-			fullScreenGrid.Children.Add(mediaPlayerElement);
-
-			popup.XamlRoot = mediaPlayerElement.XamlRoot;
-			popup.HorizontalOffset = 0;
-			popup.VerticalOffset = 0;
-			popup.ShouldConstrainToRootBounds = false;
-			popup.VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Center;
-			popup.HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Center;
-			popup.Child = fullScreenGrid;
-
-			if (!popup.IsOpen)
-			{
-				popup.IsOpen = true;
-			}
+			EnterFullScreen(appWindow, GetCurrentPageOfWindow(appWindow));
 		}
 	}
+
+	void EnterFullScreen(AppWindow appWindow, Page currentPage)
+	{
+		if (appWindow.Presenter.Kind is AppWindowPresenterKind.FullScreen)
+		{
+			windowPresenterBeforeFullScreen = null;
+		}
+		else
+		{
+			windowPresenterBeforeFullScreen = appWindow.Presenter;
+			appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+		}
+
+		// The page is kept, so the navigation bar comes back on the page it was hidden on, also when another page is current by then.
+		// Shell.GetNavBarIsVisible reads only the page's own value, while Shell also uses one set on a parent (its ShellContent, ShellSection,
+		// ShellItem or the Shell), so whether the page set one is kept too: a page that had none gets none back, and its parents decide again.
+		didPageSetNavigationBarVisibility = currentPage.IsSet(Shell.NavBarIsVisibleProperty);
+		doesNavigationBarExistBeforeFullScreen = Shell.GetNavBarIsVisible(currentPage);
+		Shell.SetNavBarIsVisible(currentPage, false);
+		pageWithHiddenNavigationBar = currentPage;
+
+		var displayInfo = DeviceDisplay.Current.MainDisplayInfo;
+		mediaPlayerElement.Width = displayInfo.Width / displayInfo.Density;
+		mediaPlayerElement.Height = displayInfo.Height / displayInfo.Density;
+
+		Children.Clear();
+		fullScreenGrid.Children.Add(mediaPlayerElement);
+
+		popup.XamlRoot = mediaPlayerElement.XamlRoot;
+		popup.HorizontalOffset = 0;
+		popup.VerticalOffset = 0;
+		popup.ShouldConstrainToRootBounds = false;
+		popup.VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Center;
+		popup.HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Center;
+		popup.Child = fullScreenGrid;
+
+		if (!popup.IsOpen)
+		{
+			popup.IsOpen = true;
+		}
+
+		customTransportControls?.UpdateFullScreenButtonIcon(isElementShownFullScreen: true);
+		RaiseFullScreenStateChanged(MediaElementScreenState.Default, MediaElementScreenState.FullScreen);
+	}
+
+	// The one way the element leaves full screen, for the button and for Dispose. The presenter comes back only if the button replaced it and the
+	// window is still full screen: the app can have given it another presenter (a compact overlay, a kiosk's own) meanwhile, and that one stays.
+	void LeaveFullScreen(AppWindow appWindow)
+	{
+		if (windowPresenterBeforeFullScreen is AppWindowPresenter presenterToRestore && appWindow.Presenter.Kind is AppWindowPresenterKind.FullScreen)
+		{
+			appWindow.SetPresenter(presenterToRestore);
+		}
+
+		windowPresenterBeforeFullScreen = null;
+
+		MoveElementOutOfFullScreen();
+	}
+
+	void MoveElementOutOfFullScreen()
+	{
+		if (pageWithHiddenNavigationBar is Page page)
+		{
+			if (didPageSetNavigationBarVisibility)
+			{
+				Shell.SetNavBarIsVisible(page, doesNavigationBarExistBeforeFullScreen);
+			}
+			else
+			{
+				page.ClearValue(Shell.NavBarIsVisibleProperty);
+			}
+
+			pageWithHiddenNavigationBar = null;
+		}
+
+		popup.IsOpen = false;
+		popup.Child = null;
+		fullScreenGrid.Children.Clear();
+		Children.Add(mediaPlayerElement);
+
+		var parent = mediaPlayerElement.Parent as FrameworkElement;
+		mediaPlayerElement.Width = parent?.Width ?? mediaPlayerElement.Width;
+		mediaPlayerElement.Height = parent?.Height ?? mediaPlayerElement.Height;
+
+		customTransportControls?.UpdateFullScreenButtonIcon(isElementShownFullScreen: false);
+		RaiseFullScreenStateChanged(MediaElementScreenState.FullScreen, MediaElementScreenState.Default);
+	}
+
+	void RaiseFullScreenStateChanged(MediaElementScreenState previousState, MediaElementScreenState newState) =>
+		fullScreenEventManager.HandleEvent(this, new FullScreenStateChangedEventArgs(previousState, newState), nameof(FullScreenStateChanged));
 }

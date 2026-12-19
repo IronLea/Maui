@@ -1,6 +1,8 @@
-﻿using Android.App;
+﻿using System.Diagnostics.CodeAnalysis;
+using Android.App;
 using Android.Content;
 using Android.Runtime;
+using Android.Util;
 using Android.Views;
 using Android.Widget;
 using AndroidX.CoordinatorLayout.Widget;
@@ -17,16 +19,42 @@ public class MauiMediaElement : CoordinatorLayout
 {
 	readonly RelativeLayout relativeLayout;
 	readonly PlayerView playerView;
+	readonly WeakEventManager fullScreenEventManager = new();
 
 	int defaultSystemUiVisibility;
-	bool isSystemBarVisible;
-	bool isFullScreen;
+	int defaultSystemBarsBehavior = WindowInsetsControllerCompat.BehaviorDefault;
+	bool isStatusBarVisible;
+	bool isNavigationBarVisible;
+	bool isDetachingFromWindow;
+
+	// Full screen is left in the window of the activity it was entered in, never in Platform.CurrentActivity's: when that activity finishes,
+	// Android resumes the activity below it, which becomes the current activity, before it destroys the finishing one and detaches this view.
+	// https://github.com/CommunityToolkit/Maui/issues/3471
+	Activity? fullScreenActivity;
+
+	// Watches the window of fullScreenActivity while the view is in full screen, to tell its removal from the other ways the view detaches
+	WindowRemovalWatcher? fullScreenWindowRemovalWatcher;
 
 #pragma warning disable CS8618 // Non-nullable field is uninitialized. Consider declaring as nullable.
 #pragma warning disable IDE0060 // Remove unused parameter
-	public MauiMediaElement(nint ptr, JniHandleOwnership jni) : base(Platform.AppContext)
+	public MauiMediaElement(nint javaReference, JniHandleOwnership transfer) : base(javaReference, transfer)
 	{
-		//Fixes no constructor found exception: https://github.com/CommunityToolkit/Maui/pull/1692#issuecomment-1955099758
+		// Fixes no constructor found exception: https://github.com/CommunityToolkit/Maui/issues/3114
+	}
+
+	public MauiMediaElement(Context? context) : base(context)
+	{
+		// Fixes no constructor found exception: https://github.com/CommunityToolkit/Maui/issues/3114
+	}
+
+	public MauiMediaElement(Context? context, IAttributeSet? attrs) : base(context, attrs)
+	{
+		// Fixes no constructor found exception: https://github.com/CommunityToolkit/Maui/issues/3114
+	}
+
+	public MauiMediaElement(Context? context, IAttributeSet? attrs, int defStyleAttr) : base(context, attrs, defStyleAttr)
+	{
+		// Fixes no constructor found exception: https://github.com/CommunityToolkit/Maui/pull/1692#issuecomment-1955099758
 	}
 #pragma warning restore CS8618 // Non-nullable field is uninitialized. Consider declaring as nullable.
 #pragma warning restore IDE0060 // Remove unused parameter
@@ -36,8 +64,13 @@ public class MauiMediaElement : CoordinatorLayout
 	/// </summary>
 	/// <param name="context">The application's <see cref="Context"/>.</param>
 	/// <param name="playerView">The <see cref="PlayerView"/> that acts as the platform media player.</param>
-	public MauiMediaElement(Context context, PlayerView playerView) : base(context)
+	/// <exception cref="ArgumentNullException">Thrown when <paramref name="context"/> or <paramref name="playerView"/> is <see langword="null"/>.</exception>
+	// Keeps MediaElement's constructor when an app inflates it from XAML loaded at run time, where no code names it: https://github.com/CommunityToolkit/Maui/issues/3114
+	[DynamicDependency(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor, typeof(MediaElement))]
+	public MauiMediaElement(Context context, PlayerView playerView) : base(context ?? throw new ArgumentNullException(nameof(context)))
 	{
+		ArgumentNullException.ThrowIfNull(playerView);
+
 		this.playerView = playerView;
 		this.playerView.SetBackgroundColor(global::Android.Graphics.Color.Black);
 		playerView.FullscreenButtonClick += OnFullscreenButtonClick;
@@ -54,11 +87,32 @@ public class MauiMediaElement : CoordinatorLayout
 		AddView(relativeLayout);
 	}
 
+	/// <summary>
+	/// Occurs when the view entered or left full screen.
+	/// </summary>
+	internal event EventHandler<FullScreenStateChangedEventArgs> FullScreenStateChanged
+	{
+		add => fullScreenEventManager.AddEventHandler(value);
+		remove => fullScreenEventManager.RemoveEventHandler(value);
+	}
+
 	public override void OnDetachedFromWindow()
 	{
-		if (isFullScreen)
+		if (fullScreenActivity is not null)
 		{
-			OnFullscreenButtonClick(this, new PlayerView.FullscreenButtonClickEventArgs(!isFullScreen));
+			isDetachingFromWindow = true;
+			try
+			{
+				OnFullscreenButtonClick(this, new PlayerView.FullscreenButtonClickEventArgs(false));
+			}
+			finally
+			{
+				isDetachingFromWindow = false;
+			}
+
+			// Full screen was left without the full-screen button: the button must leave its full-screen state too, or its next tap asks to
+			// leave a full screen that the view is no longer in. Media3 reports the new state to the click listener, which ignores it.
+			playerView.SetFullscreenButtonState(false);
 		}
 		base.OnDetachedFromWindow();
 	}
@@ -71,9 +125,10 @@ public class MauiMediaElement : CoordinatorLayout
 	protected override void OnVisibilityChanged(global::Android.Views.View changedView, [GeneratedEnum] ViewStates visibility)
 	{
 		base.OnVisibilityChanged(changedView, visibility);
-		if (isFullScreen && visibility is ViewStates.Visible)
+		if (fullScreenActivity is not null && visibility is ViewStates.Visible)
 		{
-			SetSystemBarsVisibility();
+			// Full screen is applied again: leaving it must still restore the system bars of before it was entered
+			SetSystemBarsVisibility(CurrentPlatformContext.GetWindow(fullScreenActivity), saveSystemBarsVisibility: false);
 		}
 	}
 
@@ -84,6 +139,20 @@ public class MauiMediaElement : CoordinatorLayout
 	protected override void Dispose(bool disposing)
 	{
 		if (disposing)
+		{
+			// A view that is disposed in full screen (its handler disconnected) leaves it now: a later detach of the view never reaches this
+			// disposed instance, and the player layout would stay in front of the activity, with the system bars hidden.
+			if (fullScreenActivity is not null)
+			{
+				LeaveFullScreen(fullScreenActivity);
+			}
+
+			fullScreenWindowRemovalWatcher?.Stop();
+			fullScreenWindowRemovalWatcher = null;
+		}
+
+		// Only the constructor that takes a PlayerView sets playerView: a view that Android created or wrapped has no player to release
+		if (disposing && playerView is not null)
 		{
 			try
 			{
@@ -112,55 +181,126 @@ public class MauiMediaElement : CoordinatorLayout
 		{
 			throw new InvalidOperationException("UpdatedPlayerView cannot be null when the FullScreen button is tapped");
 		}
-		var layout = CurrentPlatformContext.CurrentWindow.DecorView as ViewGroup;
-		// `p0` is the boolean value of isFullScreen being passed into the method. 
+
+		// `p0` is the boolean value of isFullScreen being passed into the method.
 		// This is a binding issue that will not be fixed as it is now part of shipped API.
-		if (e.P0)
+		// When the view is in the asked state already, nothing happens: PlayerView.SetFullscreenButtonState reports the state that
+		// OnDetachedFromWindow gives the button.
+		switch (e.P0, fullScreenActivity)
 		{
-			isFullScreen = true;
-			RemoveView(relativeLayout);
-			layout?.AddView(relativeLayout);
+			case (true, null):
+				EnterFullScreen(CurrentPlatformContext.CurrentActivity);
+				break;
+
+			case (false, Activity activity):
+				LeaveFullScreen(activity);
+				break;
+		}
+	}
+
+	void EnterFullScreen(Activity activity)
+	{
+		var window = CurrentPlatformContext.GetWindow(activity);
+
+		fullScreenActivity = activity;
+		fullScreenWindowRemovalWatcher = new WindowRemovalWatcher(window.DecorView, LeaveFullScreenOfTheRemovedWindow);
+		RemoveView(relativeLayout);
+		(window.DecorView as ViewGroup)?.AddView(relativeLayout);
+
+		SetSystemBarsVisibility(window, saveSystemBarsVisibility: true);
+
+		RaiseFullScreenStateChanged(MediaElementScreenState.Default, MediaElementScreenState.FullScreen);
+	}
+
+	void LeaveFullScreen(Activity activity)
+	{
+		var window = CurrentPlatformContext.GetWindow(activity);
+
+		fullScreenActivity = null;
+		fullScreenWindowRemovalWatcher?.Stop();
+		fullScreenWindowRemovalWatcher = null;
+
+		// The layout always leaves the decor view. The view can detach while its activity is destroyed and the decor view lives on: in OnDestroy,
+		// or when Android relaunches the activity with its window preserved (a resize) and hands the decor view to the new activity. Left there,
+		// the layout would be measured with the layout parameters of this view, which throws ClassCastException. A window that is removed has
+		// left full screen before it detaches any view (LeaveFullScreenOfTheRemovedWindow), so the decor view is not detaching its children here.
+		(relativeLayout.Parent as ViewGroup)?.RemoveView(relativeLayout);
+
+		if (isDetachingFromWindow || !IsAttachedToWindow)
+		{
+			// AddView would attach the layout to the window that this view is leaving, orphaning its SurfaceView there.
+			// AttachViewToParent skips the layout-params conversion and the layout request that AddView does.
+			AttachViewToParent(relativeLayout, 0, GenerateLayoutParams(relativeLayout.LayoutParameters));
+			RequestLayout();
 		}
 		else
 		{
-			isFullScreen = false;
-			layout?.RemoveView(relativeLayout);
 			AddView(relativeLayout);
 		}
-		// Hide/Show the SystemBars and Status bar
-		SetSystemBarsVisibility();
+
+		SetSystemBarsVisibility(window, saveSystemBarsVisibility: false);
+
+		RaiseFullScreenStateChanged(MediaElementScreenState.FullScreen, MediaElementScreenState.Default);
 	}
 
-	void SetSystemBarsVisibility()
+	// Every way into and out of full screen (the button, a detach, a window that is removed, the view's disposal) goes through EnterFullScreen and LeaveFullScreen
+	void RaiseFullScreenStateChanged(MediaElementScreenState previousState, MediaElementScreenState newState) =>
+		fullScreenEventManager.HandleEvent(this, new FullScreenStateChangedEventArgs(previousState, newState), nameof(FullScreenStateChanged));
+
+	// While the window is torn down, the decor view detaches its children in a loop over the count it read before: a child removed during that
+	// loop leaves a null that the loop then dereferences, and a child also attached to this view is detached twice. Android tells the window
+	// listeners before that loop, and the view leaves full screen then, when the decor view can still give up the layout. A later window
+	// listener that disconnects the handler, which disposes this view, then finds the view out of full screen.
+	void LeaveFullScreenOfTheRemovedWindow()
 	{
-		var currentWindow = CurrentPlatformContext.CurrentWindow;
-		var windowInsetsControllerCompat = WindowCompat.GetInsetsController(currentWindow, currentWindow.DecorView);
+		if (fullScreenActivity is Activity activity)
+		{
+			LeaveFullScreen(activity);
+
+			// Full screen was left without the full-screen button, as in OnDetachedFromWindow
+			playerView.SetFullscreenButtonState(false);
+		}
+	}
+
+	void SetSystemBarsVisibility(global::Android.Views.Window window, bool saveSystemBarsVisibility)
+	{
+		var windowInsetsControllerCompat = WindowCompat.GetInsetsController(window, window.DecorView);
 
 		var barTypes = WindowInsetsCompat.Type.StatusBars()
 			| WindowInsetsCompat.Type.SystemBars()
 			| WindowInsetsCompat.Type.NavigationBars();
 
-		if (isFullScreen)
+		if (fullScreenActivity is not null)
 		{
-			WindowCompat.SetDecorFitsSystemWindows(currentWindow, false);
+			WindowCompat.SetDecorFitsSystemWindows(window, false);
 			if (OperatingSystem.IsAndroidVersionAtLeast(30))
 			{
-				var windowInsets = currentWindow.DecorView.RootWindowInsets;
+				var windowInsets = window.DecorView.RootWindowInsets;
 				if (windowInsets is not null)
 				{
-					isSystemBarVisible = windowInsets.IsVisible(WindowInsetsCompat.Type.NavigationBars()) || windowInsets.IsVisible(WindowInsetsCompat.Type.StatusBars());
-
-					if (isSystemBarVisible)
+					// Each bar is saved on its own: an app can hide one of them alone
+					var isStatusBarVisibleNow = windowInsets.IsVisible(WindowInsetsCompat.Type.StatusBars());
+					var isNavigationBarVisibleNow = windowInsets.IsVisible(WindowInsetsCompat.Type.NavigationBars());
+					if (saveSystemBarsVisibility)
 					{
-						currentWindow.InsetsController?.Hide(WindowInsets.Type.SystemBars());
+						isStatusBarVisible = isStatusBarVisibleNow;
+						isNavigationBarVisible = isNavigationBarVisibleNow;
+					}
+
+					if (isStatusBarVisibleNow || isNavigationBarVisibleNow)
+					{
+						window.InsetsController?.Hide(WindowInsets.Type.SystemBars());
 					}
 				}
 			}
 			else
 			{
-				defaultSystemUiVisibility = (int)currentWindow.DecorView.SystemUiFlags;
+				if (saveSystemBarsVisibility)
+				{
+					defaultSystemUiVisibility = (int)window.DecorView.SystemUiFlags;
+				}
 
-				currentWindow.DecorView.SystemUiFlags = currentWindow.DecorView.SystemUiFlags
+				window.DecorView.SystemUiFlags = window.DecorView.SystemUiFlags
 					| SystemUiFlags.LayoutStable
 					| SystemUiFlags.LayoutHideNavigation
 					| SystemUiFlags.LayoutFullscreen
@@ -171,6 +311,11 @@ public class MauiMediaElement : CoordinatorLayout
 
 			if (windowInsetsControllerCompat is not null)
 			{
+				if (saveSystemBarsVisibility)
+				{
+					defaultSystemBarsBehavior = windowInsetsControllerCompat.SystemBarsBehavior;
+				}
+
 				windowInsetsControllerCompat.Hide(barTypes);
 				windowInsetsControllerCompat.SystemBarsBehavior = WindowInsetsControllerCompat.BehaviorShowTransientBarsBySwipe;
 			}
@@ -178,25 +323,80 @@ public class MauiMediaElement : CoordinatorLayout
 		}
 		else
 		{
+			// The behavior is restored first: before Android 11 it is applied through the system UI flags, which are then restored exactly.
+			if (windowInsetsControllerCompat is not null)
+			{
+				windowInsetsControllerCompat.SystemBarsBehavior = defaultSystemBarsBehavior;
+			}
+
 			if (OperatingSystem.IsAndroidVersionAtLeast(30))
 			{
-				if (isSystemBarVisible)
+				if (isStatusBarVisible || isNavigationBarVisible)
 				{
-					currentWindow.InsetsController?.Show(WindowInsets.Type.SystemBars());
+					var hiddenBars = (isStatusBarVisible ? 0 : WindowInsets.Type.StatusBars()) | (isNavigationBarVisible ? 0 : WindowInsets.Type.NavigationBars());
+					window.InsetsController?.Show(WindowInsets.Type.SystemBars() & ~hiddenBars);
 				}
 			}
 			else
 			{
-				currentWindow.DecorView.SystemUiFlags = (SystemUiFlags)defaultSystemUiVisibility;
+				window.DecorView.SystemUiFlags = (SystemUiFlags)defaultSystemUiVisibility;
 			}
 
-			if (windowInsetsControllerCompat is not null)
+			WindowCompat.SetDecorFitsSystemWindows(window, true);
+		}
+	}
+
+	// Android tears a window down (ViewRootImpl.dispatchDetachedFromWindow) by telling its OnWindowAttachListeners that the window detaches, and
+	// only then detaching the views of the window. A view that is merely removed from the window, or a decor view that Android preserves for the
+	// relaunched activity, raises no such notification.
+	sealed class WindowRemovalWatcher : Java.Lang.Object, ViewTreeObserver.IOnWindowAttachListener
+	{
+		readonly global::Android.Views.View decorView;
+		readonly Action handleWindowRemoval;
+		readonly ViewTreeObserver? viewTreeObserver;
+		bool isStopped;
+
+		public WindowRemovalWatcher(global::Android.Views.View decorView, Action handleWindowRemoval)
+		{
+			this.decorView = decorView;
+			this.handleWindowRemoval = handleWindowRemoval;
+			viewTreeObserver = decorView.ViewTreeObserver;
+			if (viewTreeObserver?.IsAlive is true)
 			{
-				windowInsetsControllerCompat.Show(barTypes);
-				windowInsetsControllerCompat.SystemBarsBehavior = WindowInsetsControllerCompat.BehaviorDefault;
+				viewTreeObserver.AddOnWindowAttachListener(this);
 			}
+		}
 
-			WindowCompat.SetDecorFitsSystemWindows(currentWindow, true);
+		public void OnWindowAttached()
+		{
+		}
+
+		public void OnWindowDetached()
+		{
+			if (!isStopped)
+			{
+				handleWindowRemoval();
+			}
+		}
+
+		// A decor view that is not attached to its window yet (full screen entered in OnCreate) hands out a floating observer: when the decor view
+		// attaches, Android moves the listeners to the observer of the window and kills the floating one. The listener is removed from both.
+		// Android still calls it when the window is being removed and an earlier window listener stopped it (it disposed the view, which leaves
+		// full screen): Android tells the listeners of a snapshot taken before. The stopped watcher then does nothing. It is not disposed, which
+		// would end the app: a disposed instance cannot be created again from Java. It is collected once Java no longer references it.
+		public void Stop()
+		{
+			isStopped = true;
+			RemoveListener(viewTreeObserver);
+			RemoveListener(decorView.ViewTreeObserver);
+		}
+
+		void RemoveListener(ViewTreeObserver? observer)
+		{
+			if (observer?.IsAlive is true)
+			{
+				observer.RemoveOnWindowAttachListener(this);
+			}
 		}
 	}
 
@@ -215,17 +415,7 @@ public class MauiMediaElement : CoordinatorLayout
 			}
 		}
 
-		public static global::Android.Views.Window CurrentWindow
-		{
-			get
-			{
-				if (CurrentActivity.Window is null)
-				{
-					throw new InvalidOperationException("Window cannot be null");
-				}
-
-				return CurrentActivity.Window;
-			}
-		}
+		public static global::Android.Views.Window GetWindow(Activity activity) =>
+			activity.Window ?? throw new InvalidOperationException("Window cannot be null");
 	}
 }

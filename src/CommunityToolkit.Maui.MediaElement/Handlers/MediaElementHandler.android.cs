@@ -12,8 +12,11 @@ public partial class MediaElementHandler : ViewHandler<MediaElement, MauiMediaEl
 	/// </summary>
 	/// <param name="handler">The associated handler.</param>
 	/// <param name="mediaElement">The associated <see cref="MediaElement"/> instance.</param>
+	/// <exception cref="ArgumentNullException">Thrown when <paramref name="handler"/> is <see langword="null"/>.</exception>
 	public static void ShouldLoopPlayback(MediaElementHandler handler, MediaElement mediaElement)
 	{
+		ArgumentNullException.ThrowIfNull(handler);
+
 		handler.MediaManager?.UpdateShouldLoopPlayback();
 	}
 
@@ -28,10 +31,28 @@ public partial class MediaElementHandler : ViewHandler<MediaElement, MauiMediaEl
 		return new(Context, playerView);
 	}
 
+	/// <inheritdoc/>
+	protected override void ConnectHandler(MauiMediaElement platformView)
+	{
+		platformView.FullScreenStateChanged += OnFullScreenStateChanged;
+		base.ConnectHandler(platformView);
+	}
+
+	/// <inheritdoc/>
+	/// <exception cref="ArgumentNullException">Thrown when <paramref name="platformView"/> is <see langword="null"/>.</exception>
 	protected override void DisconnectHandler(MauiMediaElement platformView)
 	{
+		ArgumentNullException.ThrowIfNull(platformView);
+
+		platformView.FullScreenStateChanged -= OnFullScreenStateChanged;
+
 		platformView.Dispose();
 		Dispose();
 		base.DisconnectHandler(platformView);
+	}
+
+	void OnFullScreenStateChanged(object? sender, FullScreenStateChangedEventArgs e)
+	{
+		MediaManager?.ReportFullScreenState(e.NewState);
 	}
 }

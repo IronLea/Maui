@@ -40,14 +40,45 @@ indent_size = 2
 # Organize usings
 dotnet_sort_system_directives_first = true
 
+# StyleCop.Analyzers is not referenced yet, so these settings have no effect; they record the Element Positioning order for when it is added.
+# See the "Element Positioning" section of .github/instructions/codestyle.instructions.md
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.SpecialRules.severity = none
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.SpacingRules.severity = none
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.ReadabilityRules.severity = none
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.OrderingRules.severity = none
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.NamingRules.severity = none
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.MaintainabilityRules.severity = none
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.LayoutRules.severity = none
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.DocumentationRules.severity = none
+
+# SA1201: Elements should appear in the correct order (fields -> constructors -> finalizers -> delegates -> events -> enums -> interfaces -> properties -> indexers -> methods)
+dotnet_diagnostic.SA1201.severity = warning
+
+# SA1202: Elements should be ordered by access (public -> internal -> protected internal -> protected -> private protected -> private)
+dotnet_diagnostic.SA1202.severity = warning
+
+# SA1204: Static elements should appear before instance elements
+dotnet_diagnostic.SA1204.severity = warning
+
+# SA1214: Readonly fields should appear before non-readonly fields
+dotnet_diagnostic.SA1214.severity = warning
+
+# SA1215: Instance readonly elements should appear before instance non-readonly elements
+dotnet_diagnostic.SA1215.severity = warning
+
 # IDE0160: Use file scoped namespace
 csharp_style_namespace_declarations = file_scoped:error
 
 # CS4014: Because this call is not awaited, execution of the current method continues before the call is completed
 dotnet_diagnostic.CS4014.severity = error
 
-# CS2012: ValueTask instances returned from member invocations are intended to be directly awaited. Attempts to consume a ValueTask multiple times or to directly access one's result before it's known to be completed may result in an exception or corruption. Ignoring such a ValueTask is likely an indication of a functional bug and may degrade performance.
-dotnet_diagnostic.CS2012.severity = error
+# CA2012: ValueTask instances returned from member invocations are intended to be directly awaited. Attempts to consume a ValueTask multiple times or to directly access one's result before it's known to be completed may result in an exception or corruption. Ignoring such a ValueTask is likely an indication of a functional bug and may degrade performance.
+# Warning, not error, until the existing violations are fixed
+dotnet_diagnostic.CA2012.severity = warning
+
+# CA2008: Do not create tasks without passing a TaskScheduler
+# Warning, not error, until the existing violations are fixed
+dotnet_diagnostic.CA2008.severity = warning
 
 # CS1998 : This async method lacks 'await' operators and will run synchronously. Consider using the 'await' operator to await non-blocking API calls, or 'await Task.Run(...)' to do CPU-bound work on a background thread.
 dotnet_diagnostic.CS1998.severity = error
@@ -87,7 +118,7 @@ dotnet_diagnostic.IDE0303.severity = suggestion
 
 dotnet_diagnostic.IDE1006.severity = error
 
-## Public Fields are kept Pascal Case
+## Public and Internal Fields are kept Pascal Case
 dotnet_naming_symbols.public_symbols.applicable_kinds           = field
 dotnet_naming_symbols.public_symbols.applicable_accessibilities = public, internal
 
@@ -125,6 +156,8 @@ csharp_preferred_modifier_order = public,private,protected,internal,static,exter
 
 # CA1822: Member does not access instance data and can be marked as static
 dotnet_diagnostic.CA1822.severity = suggestion
+# Public and protected members stay instance members: making them static would break callers
+dotnet_code_quality.CA1822.api_surface = private, internal
 
 # CA1050: Declare types in namespaces
 dotnet_diagnostic.CA1050.severity = error
@@ -152,3 +185,5 @@ dotnet_diagnostic.MVMTK0042.severity = error
 
 # XC0045: Binding Property not found
 dotnet_diagnostic.XC0045.severity = error
+
+csharp_space_after_keywords_in_control_flow_statements = true

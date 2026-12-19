@@ -10,10 +10,13 @@ namespace CommunityToolkit.Maui.UnitTests.Views;
 public class PopupTests : BaseViewTest
 {
 	[Fact]
-	public void PopupBackgroundColor_DefaultValue_ShouldBeWhite()
+	public void PopupBackgroundColor_DefaultValue_ShouldBeNull_AndDisplayedWhite()
 	{
 		var popup = new Popup();
-		Assert.Equal(Colors.White, popup.BackgroundColor);
+		var popupPage = new PopupPage(popup, PopupOptions.Empty);
+
+		Assert.Null(popup.BackgroundColor);
+		Assert.Equal(Colors.White, popupPage.Content.PopupBorder.BackgroundColor);
 	}
 
 	[Fact]
@@ -176,8 +179,8 @@ public class PopupTests : BaseViewTest
 		showPopupAsyncTask = page.ShowPopupAsync(popup, token: TestContext.Current.CancellationToken);
 
 		// Assert
-		Assert.Single(page.Navigation.ModalStack);
-		Assert.IsType<PopupPage>(page.Navigation.ModalStack[0]);
+		var modalPage = Assert.Single(page.Navigation.ModalStack);
+		Assert.IsType<PopupPage>(modalPage);
 
 		// Act
 		await popup.CloseAsync(TestContext.Current.CancellationToken);
@@ -185,6 +188,62 @@ public class PopupTests : BaseViewTest
 
 		// Assert
 		Assert.Empty(page.Navigation.ModalStack);
+	}
+
+	[Fact(Timeout = (int)TestDuration.Short)]
+	public async Task ShowPopupAsyncT_TaskShouldCompleteWhenPopupTCloseAsyncWithResultIsCalled()
+	{
+		// Arrange
+		const string expectedResult = "typed-result";
+		Task<IPopupResult<string>> showPopupAsyncTask;
+		var popup = new Popup<string>();
+
+		if (Application.Current?.Windows[0].Page is not Page page)
+		{
+			throw new InvalidOperationException("Page cannot be null");
+		}
+
+		// Act
+		showPopupAsyncTask = page.ShowPopupAsync<string>(popup, token: TestContext.Current.CancellationToken);
+
+		// Assert
+		var singleModalPage = Assert.Single(page.Navigation.ModalStack);
+		Assert.IsType<PopupPage>(singleModalPage);
+
+		// Act
+		await popup.CloseAsync(expectedResult, TestContext.Current.CancellationToken);
+		var popupResult = await showPopupAsyncTask;
+
+		// Assert
+		Assert.Empty(page.Navigation.ModalStack);
+		Assert.Equal(expectedResult, popupResult.Result);
+		Assert.False(popupResult.WasDismissedByTappingOutsideOfPopup);
+	}
+
+	[Fact]
+	public void PopupNotFoundException_Message_ShouldContainGuidance()
+	{
+		// Arrange
+		var exception = new PopupNotFoundException();
+
+		// Assert
+		Assert.Contains(nameof(PopupExtensions.ShowPopup), exception.Message);
+		Assert.Contains(nameof(Popup.CloseAsync), exception.Message);
+	}
+
+	[Fact]
+	public void PopupBlockedException_Message_ShouldContainBlockedPageType()
+	{
+		// Arrange
+		var page = new ContentPage();
+		var exception = new PopupBlockedException(page);
+
+		// Assert
+		var fullName = page.GetType().FullName;
+
+		Assert.NotNull(fullName);
+		Assert.Contains(fullName, exception.Message);
+		Assert.Contains(nameof(Page.Navigation), exception.Message);
 	}
 
 	sealed class PopupOverridingClose : Popup
